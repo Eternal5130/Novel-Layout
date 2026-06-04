@@ -24,22 +24,6 @@
         "duplicate_warnings": 5
       }
     },
-    "04_噪声识别_广告网址.txt": {
-      "scan": {
-        "encoding": "UTF-8",
-        "chapters": 0,
-        "noise": 6,
-        "duplicate_warnings": 0
-      }
-    },
-    "05_噪声误判保护.txt": {
-      "scan": {
-        "encoding": "UTF-8",
-        "chapters": 0,
-        "noise": 4,
-        "duplicate_warnings": 0
-      }
-    },
     "06_文本清洗_规范化.txt": {
       "scan": {
         "encoding": "UTF-8",

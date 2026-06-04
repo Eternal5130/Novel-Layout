@@ -1,5 +1,0 @@
-他说：“把 https://archive.example.com 记下来，明天还要核对证据。”
-邮件地址写成了 admin@example.com，但这不是当前网址规则要处理的重点。
-她在纸上抄了一遍 www.old-library.net，说那是旧档案馆的镜像站。
-“最新网址”四个字出现在角色台词里，不一定真是广告。
-文中提到 m.story-host.com 只是调查线索的一部分。
