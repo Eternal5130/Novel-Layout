@@ -1,0 +1,161 @@
+from __future__ import annotations
+
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSortFilterProxyModel, Qt
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import QStyledItemDelegate, QStyleOptionViewItem, QApplication
+
+from models.review_item import DetectionItem
+
+_WARN_BG = QColor("#fff3cd")
+
+
+class DetectionTableModel(QAbstractTableModel):
+    HEADERS = ("类型", "状态", "内容预览")
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._detections: list[DetectionItem] = []
+
+    def set_detections(self, detections: list[DetectionItem]) -> None:
+        self.beginResetModel()
+        self._detections = detections
+        self.endResetModel()
+
+    def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
+        if parent.isValid():
+            return 0
+        return len(self._detections)
+
+    def columnCount(self, parent: QModelIndex = QModelIndex()) -> int:
+        if parent.isValid():
+            return 0
+        return len(self.HEADERS)
+
+    def data(self, index: QModelIndex, role: int = Qt.DisplayRole):
+        if not index.isValid():
+            return None
+
+        detection = self._detections[index.row()]
+        column = index.column()
+        has_warn = "⚠" in detection.reason
+
+        if role == Qt.DisplayRole:
+            if column == 0:
+                return detection.kind.label
+            if column == 1:
+                return detection.status.label
+            if column == 2:
+                return ("⚠ " + detection.text) if has_warn else detection.text
+
+        if role == Qt.BackgroundRole and has_warn:
+            return _WARN_BG
+
+        if role == Qt.TextAlignmentRole:
+            if column in (0, 1):
+                return int(Qt.AlignCenter)
+            return int(Qt.AlignLeft | Qt.AlignVCenter)
+
+        if role == Qt.ToolTipRole:
+            parts = [detection.reason if detection.reason else detection.text]
+            if detection.rule_pattern:
+                parts.append(f"规则：{detection.rule_pattern}")
+            if detection.rule_description:
+                parts.append(f"说明：{detection.rule_description}")
+            if detection.matched_text:
+                parts.append(f"命中片段：{detection.matched_text}")
+            return "\n".join(parts)
+
+        return None
+
+    def headerData(self, section: int, orientation: Qt.Orientation, role: int = Qt.DisplayRole):
+        if role == Qt.DisplayRole:
+            if orientation == Qt.Horizontal and 0 <= section < len(self.HEADERS):
+                return self.HEADERS[section]
+            return super().headerData(section, orientation, role)
+        if role == Qt.TextAlignmentRole and orientation == Qt.Horizontal:
+            return int(Qt.AlignCenter)
+        return None
+
+    def detection_at(self, row: int) -> DetectionItem | None:
+        if 0 <= row < len(self._detections):
+            return self._detections[row]
+        return None
+
+    def refresh_row(self, row: int) -> None:
+        if 0 <= row < len(self._detections):
+            top_left = self.index(row, 0)
+            bottom_right = self.index(row, len(self.HEADERS) - 1)
+            self.dataChanged.emit(top_left, bottom_right, [Qt.DisplayRole, Qt.ToolTipRole, Qt.BackgroundRole, Qt.ForegroundRole])
+
+
+class DetectionFilterProxyModel(QSortFilterProxyModel):
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._query = ""
+        self._kind_filter: str | None = None
+        self._status_filter: str | None = None
+        self._dup_only: bool = False
+        self.setFilterCaseSensitivity(Qt.CaseInsensitive)
+
+    def set_query(self, query: str) -> None:
+        normalized = query.strip().lower()
+        if normalized == self._query:
+            return
+        self._query = normalized
+        self.invalidateFilter()
+
+    def set_kind_filter(self, kind: str | None) -> None:
+        if kind == self._kind_filter:
+            return
+        self._kind_filter = kind
+        self.invalidateFilter()
+
+    def set_status_filter(self, status: str | None) -> None:
+        if status == self._status_filter:
+            return
+        self._status_filter = status
+        self.invalidateFilter()
+
+    def set_dup_only(self, enabled: bool) -> None:
+        if enabled == self._dup_only:
+            return
+        self._dup_only = enabled
+        self.invalidateFilter()
+
+    def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:
+        model = self.sourceModel()
+        if model is None:
+            return True
+
+        detection = model.detection_at(source_row)
+        if detection is None:
+            return True
+
+        if self._kind_filter is not None and detection.kind.value != self._kind_filter:
+            return False
+
+        if self._status_filter is not None and detection.status.value != self._status_filter:
+            return False
+
+        if self._dup_only and "⚠" not in detection.reason:
+            return False
+
+        if self._query:
+            for column in range(model.columnCount()):
+                index = model.index(source_row, column, source_parent)
+                value = model.data(index, Qt.DisplayRole)
+                if value is not None and self._query in str(value).lower():
+                    return True
+            return False
+
+        return True
+
+
+class DetectionTableDelegate(QStyledItemDelegate):
+    """Keep warn-row foreground fixed under hover and selection."""
+
+    def initStyleOption(self, option: QStyleOptionViewItem, index: QModelIndex) -> None:
+        super().initStyleOption(option, index)
+        fg = index.data(Qt.ForegroundRole)
+        if fg is not None:
+            option.palette.setColor(option.palette.ColorRole.Text, fg)

@@ -1,0 +1,90 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+import re
+
+from models.review_item import DetectionItem, DetectionKind
+from models.document_state import DocumentState
+from models.rule_set import ScanRule
+
+
+@dataclass(slots=True)
+class _CompiledScanRule:
+    pattern: re.Pattern
+    index: int
+    rule: ScanRule
+
+
+class ChapterScanService:
+    def __init__(self, rules: list[ScanRule]) -> None:
+        self._patterns = tuple(self._compile(rules))
+
+    @staticmethod
+    def _compile(rules: list[ScanRule]) -> list[_CompiledScanRule]:
+        patterns: list[_CompiledScanRule] = []
+        for index, rule in enumerate(rules):
+            if not rule.enabled or not rule.pattern:
+                continue
+            if rule.kind == "keyword":
+                patterns.append(
+                    _CompiledScanRule(
+                        pattern=re.compile(re.escape(rule.pattern), re.IGNORECASE),
+                        index=index,
+                        rule=rule,
+                    )
+                )
+            else:
+                try:
+                    patterns.append(
+                        _CompiledScanRule(
+                            pattern=re.compile(rule.pattern, re.IGNORECASE),
+                            index=index,
+                            rule=rule,
+                        )
+                    )
+                except re.error:
+                    pass
+        return patterns
+
+    def detect(
+        self,
+        document: DocumentState,
+        hints: list[DetectionItem] | None = None,
+    ) -> list[DetectionItem]:
+        if hints is not None:
+            return hints
+        results: list[DetectionItem] = []
+        for line_number, line in enumerate(document.lines, start=1):
+            item = self.detect_line(line_number, line)
+            if item is not None:
+                results.append(item)
+        return results
+
+    def detect_line(self, line_number: int, text: str) -> DetectionItem | None:
+        """Scan a single line; mirrors detect() so incremental edits match a full scan."""
+        stripped = text.strip()
+        if not stripped or len(stripped) > 40:
+            return None
+        for compiled in self._patterns:
+            match = compiled.pattern.match(stripped)
+            if not match:
+                continue
+            return DetectionItem(
+                kind=DetectionKind.CHAPTER,
+                line_number=line_number,
+                text=stripped,
+                reason=self._match_reason(compiled),
+                rule_index=compiled.index,
+                rule_kind=compiled.rule.kind,
+                rule_pattern=compiled.rule.pattern,
+                rule_description=compiled.rule.description,
+                matched_text=match.group(0),
+            )
+        return None
+
+    @staticmethod
+    def _match_reason(compiled: _CompiledScanRule) -> str:
+        description = compiled.rule.description.strip()
+        if description:
+            return f"匹配章节标题规则：{description}"
+        return f"匹配章节标题规则 #{compiled.index + 1}"

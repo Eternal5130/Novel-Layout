@@ -1,0 +1,2676 @@
+from __future__ import annotations
+
+from collections import defaultdict, deque
+from dataclasses import replace
+from html import escape
+from pathlib import Path
+
+from PySide6.QtCore import (
+    QItemSelectionModel,
+    QModelIndex,
+    QObject,
+    QRunnable,
+    QThreadPool,
+    QTimer,
+    Qt,
+    Signal,
+    Slot,
+)
+from PySide6.QtGui import QAction, QGuiApplication
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressDialog,
+    QPushButton,
+    QSplitter,
+    QStatusBar,
+    QTableView,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QTextBrowser,
+    QToolBar,
+    QVBoxLayout,
+    QWidget,
+)
+
+from core.chapter_dedup_service import annotate_duplicates
+from core.chapter_scan_service import ChapterScanService
+from core.chapter_structure_diagnostic_service import ChapterStructureDiagnosticService
+from core.duplicate_content_diagnostic_service import DuplicateContentDiagnosticService
+from core.editor_service import ChapterSection, EditorService
+from core.epub_reader import EpubReader
+from core.layout_processor import LayoutProcessor
+from core.noise_scan_service import NoiseScanService
+from core.ai_regex_service import AiRegexService
+from core.rule_diagnostic_service import RuleDiagnosticService
+from core.rule_store import RuleStore
+from core.settings_store import SettingsStore
+from core.txt_reader import TxtReader
+from models.diagnostic_item import DiagnosticCategory, DiagnosticItem, DiagnosticSeverity
+from models.rule_set import ReplaceRule, RuleSet, ScanRule
+from models.document_state import DocumentState
+from models.edit_operation import EditOperation
+from models.processed_document import LayoutOptions, ProcessedDocument
+from models.review_item import DetectionItem, DetectionKind, DetectionStatus
+from ui import tokens
+from ui.detection_table_model import DetectionFilterProxyModel, DetectionTableModel, DetectionTableDelegate
+from ui.error_dialog import show_scrollable_error
+from ui.preview_list import (
+    PreviewBadge,
+    PreviewListDelegate,
+    PreviewListModel,
+    PreviewListView,
+    PreviewRow,
+)
+from ui.ai_settings_dialog import AiSettingsDialog
+from ui.ai_regex_review_dialog import AiRegexReviewDialog
+from ui.chapter_edit_dialog import ChapterEditDialog
+from ui.rule_manager_dialog import RuleManagerDialog
+
+
+SOURCE_PREVIEW_WINDOW = 220
+EDITOR_CONTEXT_WINDOW = 21
+
+_META_LABEL_STYLE = f"""
+    QLabel {{
+        padding: 8px 14px;
+        border: none;
+        border-left: 3px solid {tokens.BORDER_DASHED};
+        border-radius: 4px;
+        background: {tokens.BG_ALT_ROW};
+        color: {tokens.TEXT_SECONDARY};
+        font-size: 12px;
+    }}
+"""
+
+_PREVIEW_LIST_STYLE = f"""
+    QListView {{
+        background: {tokens.BG_SURFACE};
+        border: 1px solid {tokens.BORDER_LIGHT};
+        border-radius: 8px;
+        outline: none;
+        padding: 6px 0;
+    }}
+    QListView::item {{
+        border: none;
+        padding: 0;
+        margin: 0;
+    }}
+    QScrollBar:vertical {{
+        width: 6px;
+        background: transparent;
+        margin: 4px 0;
+    }}
+    QScrollBar::handle:vertical {{
+        background: {tokens.BORDER_MID};
+        border-radius: 3px;
+        min-height: 24px;
+    }}
+    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+        height: 0;
+    }}
+"""
+
+_FILTER_COMBO_STYLE = f"""
+    QComboBox {{
+        background: {tokens.BG_WHITE};
+        color: {tokens.TEXT_PRIMARY};
+        border: 1px solid {tokens.BORDER_LIGHT};
+        border-radius: 6px;
+        padding: 4px 10px;
+        font-size: 12px;
+    }}
+    QComboBox:hover {{
+        border-color: {tokens.BORDER_HOVER};
+    }}
+    QComboBox::drop-down {{
+        border: none;
+        width: 20px;
+    }}
+    QComboBox QAbstractItemView {{
+        background: {tokens.BG_WHITE};
+        border: 1px solid {tokens.BORDER_LIGHT};
+        selection-background-color: {tokens.BG_SELECTED};
+        selection-color: {tokens.TEXT_PRIMARY};
+        outline: none;
+    }}
+"""
+
+_DETECTION_TABLE_STYLE = f"""
+    QTableView {{
+        background: {tokens.BG_WHITE};
+        alternate-background-color: {tokens.BG_ALT_ROW};
+        color: {tokens.TEXT_PRIMARY};
+        border: 1px solid {tokens.BORDER_LIGHT};
+        border-radius: 8px;
+        gridline-color: transparent;
+        selection-background-color: {tokens.BG_SELECTED};
+        selection-color: {tokens.TEXT_PRIMARY};
+        outline: none;
+    }}
+    QTableView::item {{
+        padding: 5px 10px;
+        border: none;
+        border-bottom: 1px solid {tokens.BORDER_MID};
+    }}
+    QTableView::item:hover {{
+        background: {tokens.BG_HOVER};
+        color: {tokens.TEXT_PRIMARY};
+    }}
+    QTableView::item:selected {{
+        background: {tokens.BG_SELECTED};
+        color: {tokens.TEXT_PRIMARY};
+    }}
+    QTableView::item:selected:hover {{
+        background: {tokens.BG_SELECTED_HOVER};
+        color: {tokens.TEXT_PRIMARY};
+    }}
+    QHeaderView::section {{
+        background: {tokens.BG_SURFACE};
+        color: {tokens.TEXT_SECONDARY};
+        border: none;
+        border-bottom: 2px solid {tokens.BORDER_LIGHT};
+        padding: 7px 10px;
+        font-weight: 700;
+        font-size: 12px;
+        letter-spacing: 0.3px;
+    }}
+    QScrollBar:vertical {{
+        width: 6px;
+        background: transparent;
+        margin: 4px 0;
+    }}
+    QScrollBar::handle:vertical {{
+        background: {tokens.BORDER_MID};
+        border-radius: 3px;
+        min-height: 24px;
+    }}
+    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+        height: 0;
+    }}
+"""
+
+_RESULT_HTML_CSS = f"""
+    body {{
+        font-family: 'Segoe UI', 'Microsoft YaHei UI', sans-serif;
+        background: {tokens.BG_SURFACE};
+        color: #1e293b;
+        padding: 12px 14px;
+        margin: 0;
+        font-size: 14px;
+        line-height: 1.6;
+    }}
+    .meta {{
+        margin: 0 0 12px 0;
+        padding: 8px 14px;
+        border: none;
+        border-left: 3px solid {tokens.BORDER_DASHED};
+        border-radius: 4px;
+        background: {tokens.BG_ALT_ROW};
+        color: {tokens.TEXT_SECONDARY};
+        font-size: 12px;
+    }}
+    .line {{
+        margin: 0 0 6px 0;
+    }}
+    .line-link {{
+        display: block;
+        width: 100%;
+        box-sizing: border-box;
+        padding: 7px 12px;
+        border: 1px solid {tokens.BORDER_LIGHT};
+        border-radius: 6px;
+        background: {tokens.BG_WHITE};
+        white-space: pre-wrap;
+        color: inherit;
+        text-decoration: none;
+        cursor: pointer;
+        transition: border-color 0.15s;
+    }}
+    .line-link:hover {{
+        border-color: {tokens.BORDER_HOVER};
+        background: {tokens.BG_HOVER};
+    }}
+    .line-number {{
+        display: inline-block;
+        width: 52px;
+        color: {tokens.TEXT_MUTED};
+        font-size: 12px;
+        user-select: none;
+    }}
+    .badge {{
+        display: inline-block;
+        margin-right: 8px;
+        padding: 1px 8px;
+        border-radius: 999px;
+        font-size: 11px;
+        font-weight: 700;
+    }}
+    .chapter-line {{
+        background: {tokens.LINE_CHAPTER_BG};
+        border-left: 4px solid {tokens.LINE_CHAPTER_ACCENT};
+    }}
+    .active-edit-line {{
+        box-shadow: 0 0 0 2px {tokens.LINE_ACTIVE_EDIT_ACCENT} inset;
+        background: {tokens.LINE_ACTIVE_EDIT_BG};
+        border-color: {tokens.LINE_ACTIVE_EDIT_BORDER};
+        border-left: 4px solid {tokens.LINE_ACTIVE_EDIT_ACCENT};
+    }}
+    .pending-line {{
+        background: {tokens.LINE_PENDING_BG};
+        border-left: 4px solid {tokens.LINE_PENDING_ACCENT};
+    }}
+    .confirmed-line {{
+        background: {tokens.LINE_CONFIRMED_BG};
+        border-left: 4px solid {tokens.LINE_CONFIRMED_ACCENT};
+    }}
+    .ignored-line {{
+        background: {tokens.LINE_IGNORED_BG};
+        border-left: 4px solid {tokens.LINE_IGNORED_ACCENT};
+    }}
+    .chapter-badge {{
+        background: {tokens.BADGE_CHAPTER_BG};
+        color: {tokens.BADGE_CHAPTER_FG};
+    }}
+    .status-pending {{
+        background: {tokens.BADGE_PENDING_BG};
+        color: {tokens.BADGE_PENDING_FG};
+    }}
+    .status-confirmed {{
+        background: {tokens.BADGE_CONFIRMED_BG};
+        color: {tokens.BADGE_CONFIRMED_FG};
+    }}
+    .status-ignored {{
+        background: {tokens.BADGE_IGNORED_BG};
+        color: {tokens.BADGE_IGNORED_FG};
+    }}
+"""
+
+
+class ScanTaskSignals(QObject):
+    finished = Signal(object, object)
+    error = Signal(str)
+
+
+class ScanTask(QRunnable):
+    def __init__(
+        self,
+        *,
+        source_path: Path | None = None,
+        document: DocumentState | None = None,
+        detect_chapter: bool,
+        detect_noise: bool,
+        chapter_hints: list[DetectionItem] | None = None,
+        chapter_rules: list[ScanRule] | None = None,
+        noise_rules: list[ScanRule] | None = None,
+    ) -> None:
+        super().__init__()
+        self.source_path = source_path
+        self.document = document
+        self.detect_chapter = detect_chapter
+        self.detect_noise = detect_noise
+        self.chapter_hints = chapter_hints
+        self.chapter_rules = chapter_rules
+        self.noise_rules = noise_rules
+        self.signals = ScanTaskSignals()
+
+    @Slot()
+    def run(self) -> None:
+        try:
+            document = self.document
+            if self.source_path is not None:
+                document = TxtReader().read(self.source_path)
+            if document is None:
+                raise ValueError("没有可扫描的文档。")
+
+            detections: list[DetectionItem] = []
+            if self.detect_chapter:
+                detections.extend(ChapterScanService(self.chapter_rules).detect(document, hints=self.chapter_hints))
+            if self.detect_noise:
+                detections.extend(NoiseScanService(self.noise_rules).detect(document))
+
+            detections.sort(key=lambda item: (item.line_number, item.kind.value, item.text.lower()))
+            self.signals.finished.emit(document, detections)
+        except Exception as exc:  # pragma: no cover - worker path
+            self.signals.error.emit(str(exc))
+
+
+class LayoutTaskSignals(QObject):
+    finished = Signal(object)
+    error = Signal(str)
+
+
+class LayoutTask(QRunnable):
+    def __init__(
+        self,
+        *,
+        document: DocumentState,
+        detections: list[DetectionItem],
+        options: LayoutOptions,
+        replace_rules: list | None = None,
+    ) -> None:
+        super().__init__()
+        self.document = document
+        self.detections = list(detections)
+        self.options = options
+        self.replace_rules = replace_rules
+        self.signals = LayoutTaskSignals()
+
+    @Slot()
+    def run(self) -> None:
+        try:
+            processed_document = LayoutProcessor().apply(
+                document=self.document,
+                detections=self.detections,
+                options=self.options,
+                replace_rules=self.replace_rules,
+            )
+            self.signals.finished.emit(processed_document)
+        except Exception as exc:  # pragma: no cover - worker path
+            self.signals.error.emit(str(exc))
+
+
+class AiRegexTaskSignals(QObject):
+    finished = Signal(object)
+    error = Signal(str)
+
+
+class AiRegexTask(QRunnable):
+    def __init__(
+        self,
+        *,
+        document: DocumentState,
+        settings,
+        rule_type: str,
+        selected_line_numbers: list[int],
+        existing_rules: list,
+        replacement_samples: list[tuple[str, str]] | None = None,
+    ) -> None:
+        super().__init__()
+        self.document = document
+        self.settings = settings
+        self.rule_type = rule_type
+        self.selected_line_numbers = selected_line_numbers
+        self.existing_rules = existing_rules
+        self.replacement_samples = replacement_samples or []
+        self.signals = AiRegexTaskSignals()
+
+    @Slot()
+    def run(self) -> None:
+        try:
+            rules = AiRegexService(self.settings).generate_rules(
+                rule_type=self.rule_type,
+                document=self.document,
+                selected_line_numbers=self.selected_line_numbers,
+                existing_rules=self.existing_rules,
+                replacement_samples=self.replacement_samples,
+            )
+            self.signals.finished.emit(rules)
+        except Exception as exc:  # pragma: no cover - worker path
+            self.signals.error.emit(str(exc))
+
+
+class AppWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle("小说排版助手")
+        self.resize(1380, 880)
+        self.setWindowTitle("小说排版助手")
+
+        self.thread_pool = QThreadPool(self)
+        self.editor_service = EditorService()
+        self.rule_diagnostic_service = RuleDiagnosticService()
+        self.chapter_diagnostic_service = ChapterStructureDiagnosticService()
+        self.duplicate_diagnostic_service = DuplicateContentDiagnosticService()
+        self.rule_store = RuleStore()
+        self.rule_set = self.rule_store.load()
+        self.settings_store = SettingsStore()
+        self.ai_settings = self.settings_store.load()
+        self._ai_progress: QProgressDialog | None = None
+        self._pending_ai_regex_lines: list[int] = []
+        self._pending_ai_rule_type = "noise"
+        self._pending_ai_replacement_samples: list[tuple[str, str]] = []
+        self.ai_regex_samples: dict[int, str] = {}
+
+        self.document_state = DocumentState.empty()
+        self.detections: list[DetectionItem] = []
+        self.detections_by_line: dict[int, list[DetectionItem]] = defaultdict(list)
+        self.chapter_sections: list[ChapterSection] = []
+        self.diagnostic_items: list[DiagnosticItem] = []
+        self.chapter_titles_for_output: set[str] = set()
+        self.chapter_count = 0
+        self.noise_count = 0
+        self.pending_count = 0
+        self.undo_stack: list[EditOperation] = []
+        self.current_paragraph_line: int | None = None
+
+        self.processed_document: ProcessedDocument | None = None
+        self.source_focus_line = 1
+        self.result_focus_source_line = 1
+        self.pending_scan_focus_line = 1
+        self.source_preview_range: tuple[int, int] | None = None
+        self._busy = False
+        self._active_tasks: list[QRunnable] = []
+
+        self._build_ui()
+        self._init_empty_document()
+
+    def _build_ui(self) -> None:
+        self._build_toolbar()
+        self._build_status_bar()
+
+        root = QWidget(self)
+        layout = QVBoxLayout(root)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(12)
+
+        summary_layout = QHBoxLayout()
+        self.file_label = QLabel("当前文件：未打开")
+        self.encoding_label = QLabel("编码：UTF-8")
+        self.summary_label = QLabel("准备就绪")
+        self.summary_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        summary_layout.addWidget(self.file_label)
+        summary_layout.addStretch(1)
+        summary_layout.addWidget(self.encoding_label)
+        summary_layout.addWidget(self.summary_label)
+        layout.addLayout(summary_layout)
+
+        splitter = QSplitter(Qt.Horizontal, self)
+        splitter.addWidget(self._build_chapter_panel())
+        splitter.addWidget(self._build_preview_panel())
+        splitter.addWidget(self._build_actions_panel())
+        splitter.setSizes([280, 760, 380])
+        layout.addWidget(splitter, 1)
+
+        self.setCentralWidget(root)
+
+    def _build_toolbar(self) -> None:
+        toolbar = QToolBar("主要操作", self)
+        toolbar.setMovable(False)
+
+        self.open_action = QAction("打开文件", self)
+        self.open_action.triggered.connect(self.open_txt_file)
+        toolbar.addAction(self.open_action)
+
+        self.scan_action = QAction("重新扫描", self)
+        self.scan_action.triggered.connect(self.refresh_detection_results)
+        toolbar.addAction(self.scan_action)
+
+        self.apply_action = QAction("执行整理", self)
+        self.apply_action.triggered.connect(self.apply_layout)
+        toolbar.addAction(self.apply_action)
+
+        self.export_action = QAction("导出 TXT", self)
+        self.export_action.triggered.connect(self.export_txt)
+        toolbar.addAction(self.export_action)
+
+        toolbar.addSeparator()
+
+        self.rules_action = QAction("规则管理", self)
+        self.rules_action.triggered.connect(self.show_rules_dialog)
+        toolbar.addAction(self.rules_action)
+
+        toolbar.addSeparator()
+
+        self.ai_detect_action = QAction("AI生成规则", self)
+        self.ai_detect_action.setToolTip("根据原文中选中的多条样例生成章节标题或冗余内容规则")
+        self.ai_detect_action.triggered.connect(self.run_ai_regex_generation)
+        toolbar.addAction(self.ai_detect_action)
+
+        self.ai_settings_action = QAction("AI 设置", self)
+        self.ai_settings_action.triggered.connect(self.show_ai_settings_dialog)
+        toolbar.addAction(self.ai_settings_action)
+
+        self.addToolBar(toolbar)
+
+    def _build_status_bar(self) -> None:
+        status_bar = QStatusBar(self)
+        status_bar.showMessage("请先打开 TXT 文件，确认识别结果后再执行整理。")
+        self.setStatusBar(status_bar)
+
+    def _build_chapter_panel(self) -> QWidget:
+        group = QGroupBox("章节列表", self)
+        layout = QVBoxLayout(group)
+        layout.setContentsMargins(12, 16, 12, 12)
+        layout.setSpacing(10)
+
+        self.chapter_summary_label = QLabel("已识别 0 个章节候选")
+        layout.addWidget(self.chapter_summary_label)
+
+        self.chapter_search_input = QLineEdit(self)
+        self.chapter_search_input.setPlaceholderText("搜索章节标题")
+        self.chapter_search_input.textChanged.connect(self._apply_chapter_list_filter)
+        layout.addWidget(self.chapter_search_input)
+
+        self.chapter_list = QListWidget(self)
+        self.chapter_list.currentRowChanged.connect(self._handle_selected_chapter)
+        layout.addWidget(self.chapter_list, 1)
+
+        return group
+
+    def _build_preview_panel(self) -> QWidget:
+        group = QGroupBox("内容预览", self)
+        layout = QVBoxLayout(group)
+        layout.setContentsMargins(12, 16, 12, 12)
+        layout.setSpacing(10)
+
+        self.preview_tabs = QTabWidget(self)
+        (
+            self.source_preview_tab,
+            self.source_preview_meta_label,
+            self.source_preview_view,
+            self.source_preview_model,
+        ) = self._build_preview_list_tab(self._handle_source_preview_clicked)
+        self.source_preview_view.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.source_preview_view.customContextMenuRequested.connect(self._show_source_preview_context_menu)
+        self.result_outline_tab = QWidget(self)
+        outline_layout = QHBoxLayout(self.result_outline_tab)
+        outline_layout.setContentsMargins(0, 0, 0, 0)
+        outline_layout.setSpacing(12)
+
+        outline_splitter = QSplitter(Qt.Horizontal, self.result_outline_tab)
+        result_outline_left = QWidget(self.result_outline_tab)
+        result_outline_left_layout = QVBoxLayout(result_outline_left)
+        result_outline_left_layout.setContentsMargins(0, 0, 0, 0)
+        result_outline_left_layout.setSpacing(8)
+
+        self.result_outline_summary_label = QLabel("整理后章节：0")
+        result_outline_left_layout.addWidget(self.result_outline_summary_label)
+
+        self.result_outline_search_input = QLineEdit(self.result_outline_tab)
+        self.result_outline_search_input.setPlaceholderText("搜索整理后的章节标题")
+        self.result_outline_search_input.textChanged.connect(self._apply_result_outline_filter)
+        result_outline_left_layout.addWidget(self.result_outline_search_input)
+
+        self.result_chapter_list = QListWidget(self.result_outline_tab)
+        self.result_chapter_list.currentRowChanged.connect(self._handle_selected_result_chapter)
+        self.result_chapter_list.setFixedWidth(220)
+        self.result_chapter_list.setTextElideMode(Qt.ElideRight)
+        self.result_chapter_list.setStyleSheet("""
+            QListWidget::item {
+                padding: 5px 8px;
+            }
+        """)
+        result_outline_left_layout.addWidget(self.result_chapter_list, 1)
+        outline_splitter.addWidget(result_outline_left)
+
+        self.result_chapter_preview = QTextBrowser(self.result_outline_tab)
+        outline_splitter.addWidget(self.result_chapter_preview)
+        outline_splitter.setSizes([260, 520])
+        outline_layout.addWidget(outline_splitter)
+
+        self.diagnostics_tab = self._build_diagnostics_tab()
+
+        self.preview_tabs.addTab(self.source_preview_tab, "原文")
+        self.preview_tabs.addTab(self.result_outline_tab, "整理结果")
+        self.preview_tabs.addTab(self.diagnostics_tab, "诊断")
+        layout.addWidget(self.preview_tabs, 1)
+
+        return group
+
+    def _build_preview_list_tab(self, click_handler):
+        tab = QWidget(self)
+        tab_layout = QVBoxLayout(tab)
+        tab_layout.setContentsMargins(0, 0, 0, 0)
+        tab_layout.setSpacing(10)
+
+        meta_label = QLabel(tab)
+        meta_label.setWordWrap(True)
+        meta_label.setStyleSheet(_META_LABEL_STYLE)
+        tab_layout.addWidget(meta_label)
+
+        view = PreviewListView(tab)
+        view.setModel(PreviewListModel(view))
+        view.setItemDelegate(PreviewListDelegate(view))
+        view.setSelectionMode(PreviewListView.ExtendedSelection)
+        view.setVerticalScrollMode(PreviewListView.ScrollPerPixel)
+        view.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        view.setEditTriggers(PreviewListView.NoEditTriggers)
+        view.setStyleSheet(_PREVIEW_LIST_STYLE)
+        view.clicked.connect(click_handler)
+        tab_layout.addWidget(view, 1)
+
+        return tab, meta_label, view, view.model()
+
+    def _build_diagnostics_tab(self) -> QWidget:
+        tab = QWidget(self)
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+
+        self.diagnostics_summary_label = QLabel("诊断：尚未扫描")
+        self.diagnostics_summary_label.setWordWrap(True)
+        self.diagnostics_summary_label.setStyleSheet(_META_LABEL_STYLE)
+        layout.addWidget(self.diagnostics_summary_label)
+
+        splitter = QSplitter(Qt.Vertical, tab)
+        self.diagnostics_table = QTableWidget(0, 4, tab)
+        self.diagnostics_table.setHorizontalHeaderLabels(["级别", "分类", "行号", "问题"])
+        self.diagnostics_table.verticalHeader().setVisible(False)
+        self.diagnostics_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.diagnostics_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.diagnostics_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.diagnostics_table.setAlternatingRowColors(True)
+        self.diagnostics_table.setWordWrap(False)
+        self.diagnostics_table.setTextElideMode(Qt.ElideRight)
+        self.diagnostics_table.setStyleSheet(_DETECTION_TABLE_STYLE)
+        diag_header = self.diagnostics_table.horizontalHeader()
+        diag_header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        diag_header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        diag_header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        diag_header.setSectionResizeMode(3, QHeaderView.Stretch)
+        self.diagnostics_table.itemSelectionChanged.connect(self._handle_selected_diagnostic)
+        self.diagnostics_table.cellDoubleClicked.connect(
+            lambda *_args: self.preview_tabs.setCurrentWidget(self.source_preview_tab)
+        )
+        splitter.addWidget(self.diagnostics_table)
+
+        self.diagnostics_detail = QTextBrowser(tab)
+        splitter.addWidget(self.diagnostics_detail)
+        splitter.setSizes([360, 220])
+        layout.addWidget(splitter, 1)
+
+        return tab
+
+    def _build_actions_panel(self) -> QWidget:
+        panel = QWidget(self)
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+
+        from PySide6.QtWidgets import QGridLayout
+
+        # --- 文本清洗 ---
+        clean_group = QGroupBox("文本清洗", self)
+        clean_layout = QGridLayout(clean_group)
+        clean_layout.setContentsMargins(12, 10, 12, 8)
+        clean_layout.setSpacing(4)
+        clean_layout.setColumnStretch(0, 1)
+        clean_layout.setColumnStretch(1, 1)
+
+        self.strip_invisible_checkbox = QCheckBox("不可见字符 / 全角转半角")
+        self.strip_invisible_checkbox.setChecked(True)
+        self.strip_invisible_checkbox.setToolTip("清除零宽空格、BOM、软连字等不可见字符；全角字母数字转半角")
+        clean_layout.addWidget(self.strip_invisible_checkbox, 0, 0)
+
+        self.decode_html_checkbox = QCheckBox("HTML 实体解码")
+        self.decode_html_checkbox.setChecked(True)
+        self.decode_html_checkbox.setToolTip("将 &amp; &lt; &nbsp; 等 HTML 实体还原为普通字符")
+        clean_layout.addWidget(self.decode_html_checkbox, 0, 1)
+
+        self.remove_cjk_spaces_checkbox = QCheckBox("汉字间空格")
+        self.remove_cjk_spaces_checkbox.setChecked(True)
+        self.remove_cjk_spaces_checkbox.setToolTip("删除相邻汉字之间多余的空格")
+        clean_layout.addWidget(self.remove_cjk_spaces_checkbox, 1, 0)
+
+        self.cleanup_blank_lines_checkbox = QCheckBox("合并连续空行")
+        self.cleanup_blank_lines_checkbox.setChecked(True)
+        self.cleanup_blank_lines_checkbox.setToolTip("将多个连续空行压缩为单个空行")
+        clean_layout.addWidget(self.cleanup_blank_lines_checkbox, 1, 1)
+
+        self.normalize_indent_checkbox = QCheckBox("段首缩进")
+        self.normalize_indent_checkbox.setChecked(True)
+        self.normalize_indent_checkbox.setToolTip("统一段首缩进为四个空格")
+        clean_layout.addWidget(self.normalize_indent_checkbox, 2, 0)
+
+        layout.addWidget(clean_group)
+
+        # --- 章节与排版 ---
+        options_group = QGroupBox("章节与排版", self)
+        options_layout = QGridLayout(options_group)
+        options_layout.setContentsMargins(12, 10, 12, 8)
+        options_layout.setSpacing(4)
+        options_layout.setColumnStretch(0, 1)
+        options_layout.setColumnStretch(1, 1)
+
+        self.detect_chapter_checkbox = QCheckBox("识别章节")
+        self.detect_chapter_checkbox.setChecked(True)
+        self.detect_chapter_checkbox.setToolTip("自动识别章节标题行")
+        options_layout.addWidget(self.detect_chapter_checkbox, 0, 0)
+
+        self.detect_ads_checkbox = QCheckBox("识别冗余")
+        self.detect_ads_checkbox.setChecked(True)
+        self.detect_ads_checkbox.setToolTip("自动识别广告、网址等冗余内容")
+        options_layout.addWidget(self.detect_ads_checkbox, 0, 1)
+
+        self.normalize_chapter_title_checkbox = QCheckBox("统一章节格式")
+        self.normalize_chapter_title_checkbox.setChecked(False)
+        self.normalize_chapter_title_checkbox.setToolTip("将章节标题统一为标准格式")
+        options_layout.addWidget(self.normalize_chapter_title_checkbox, 1, 0)
+
+        self.force_normalize_checkbox = QCheckBox("强制标准化")
+        self.force_normalize_checkbox.setChecked(False)
+        self.force_normalize_checkbox.setEnabled(False)
+        self.force_normalize_checkbox.setToolTip("强制将章节标题改写为标准格式（需先开启统一章节格式）")
+        options_layout.addWidget(self.force_normalize_checkbox, 1, 1)
+        self.normalize_chapter_title_checkbox.toggled.connect(self.force_normalize_checkbox.setEnabled)
+        self.normalize_chapter_title_checkbox.toggled.connect(
+            lambda checked: self.force_normalize_checkbox.setChecked(False) if not checked else None
+        )
+
+        self.renumber_chapters_checkbox = QCheckBox("重新编号")
+        self.renumber_chapters_checkbox.setChecked(False)
+        self.renumber_chapters_checkbox.setToolTip("按顺序重新编号所有章节")
+        options_layout.addWidget(self.renumber_chapters_checkbox, 2, 0)
+
+        self.force_prefix_numbering_checkbox = QCheckBox("强制前置编号")
+        self.force_prefix_numbering_checkbox.setChecked(False)
+        self.force_prefix_numbering_checkbox.setEnabled(False)
+        self.force_prefix_numbering_checkbox.setToolTip(
+            "在章节标题前强行追加 “第X章 ”，保留原标题内容（需先开启重新编号）"
+        )
+        options_layout.addWidget(self.force_prefix_numbering_checkbox, 2, 1)
+        self.renumber_chapters_checkbox.toggled.connect(self.force_prefix_numbering_checkbox.setEnabled)
+        self.renumber_chapters_checkbox.toggled.connect(
+            lambda checked: self.force_prefix_numbering_checkbox.setChecked(False) if not checked else None
+        )
+
+        self.split_long_lines_checkbox = QCheckBox("拆分长段落")
+        self.split_long_lines_checkbox.setChecked(False)
+        self.split_long_lines_checkbox.setToolTip("将超长段落按标点拆分")
+        options_layout.addWidget(self.split_long_lines_checkbox, 3, 0)
+
+        self.auto_confirm_noise_checkbox = QCheckBox("自动确认冗余")
+        self.auto_confirm_noise_checkbox.setChecked(False)
+        self.auto_confirm_noise_checkbox.setToolTip("扫描后自动将识别到的冗余内容标记为已确认")
+        options_layout.addWidget(self.auto_confirm_noise_checkbox, 3, 1)
+
+        convert_label = QLabel("简繁转换：")
+        options_layout.addWidget(convert_label, 4, 0)
+        self.convert_chinese_combo = QComboBox()
+        self.convert_chinese_combo.addItem("不转换", "")
+        self.convert_chinese_combo.addItem("简体 → 繁体", "s2t")
+        self.convert_chinese_combo.addItem("繁体 → 简体", "t2s")
+        options_layout.addWidget(self.convert_chinese_combo, 4, 1)
+
+        layout.addWidget(options_group)
+
+        detections_group = QGroupBox("识别结果", self)
+        detections_layout = QVBoxLayout(detections_group)
+        detections_layout.setContentsMargins(8, 8, 8, 6)
+        detections_layout.setSpacing(4)
+
+        self.detection_table_model = DetectionTableModel(self)
+        self.detection_filter_proxy_model = DetectionFilterProxyModel(self)
+        self.detection_filter_proxy_model.setSourceModel(self.detection_table_model)
+
+        self.detection_search_input = QLineEdit(self)
+        self.detection_search_input.setPlaceholderText("搜索章节标题或内容")
+        self.detection_search_input.textChanged.connect(self._apply_detection_filter)
+        detections_layout.addWidget(self.detection_search_input)
+
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(8)
+
+        self.detection_kind_combo = QComboBox(self)
+        self.detection_kind_combo.addItem("全部类型", None)
+        self.detection_kind_combo.addItem("章节", "chapter")
+        self.detection_kind_combo.addItem("冗余", "noise")
+        self.detection_kind_combo.setStyleSheet(_FILTER_COMBO_STYLE)
+        self.detection_kind_combo.currentIndexChanged.connect(self._apply_detection_filter)
+        filter_row.addWidget(self.detection_kind_combo, 1)
+
+        self.detection_status_combo = QComboBox(self)
+        self.detection_status_combo.addItem("全部状态", None)
+        self.detection_status_combo.addItem("待处理", "pending")
+        self.detection_status_combo.addItem("已确认", "confirmed")
+        self.detection_status_combo.addItem("已忽略", "ignored")
+        self.detection_status_combo.setStyleSheet(_FILTER_COMBO_STYLE)
+        self.detection_status_combo.currentIndexChanged.connect(self._apply_detection_filter)
+        filter_row.addWidget(self.detection_status_combo, 1)
+
+        self.detection_dup_checkbox = QCheckBox(
+            "仅重复标题", self
+        )
+        self.detection_dup_checkbox.toggled.connect(self._apply_detection_filter)
+        filter_row.addWidget(self.detection_dup_checkbox)
+
+        detections_layout.addLayout(filter_row)
+
+        self.detection_filter_summary_label = QLabel("显示 0 / 0 条")
+        detections_layout.addWidget(self.detection_filter_summary_label)
+
+        self.detection_table = QTableView(self)
+        self.detection_table.setModel(self.detection_filter_proxy_model)
+        header = self.detection_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.Stretch)
+        self.detection_table.verticalHeader().setVisible(False)
+        self.detection_table.setSelectionBehavior(QTableView.SelectRows)
+        self.detection_table.setSelectionMode(QTableView.SingleSelection)
+        self.detection_table.setEditTriggers(QTableView.NoEditTriggers)
+        self.detection_table.setAlternatingRowColors(True)
+        self.detection_table.setWordWrap(False)
+        self.detection_table.setTextElideMode(Qt.ElideRight)
+        self.detection_table.setShowGrid(False)
+        self.detection_table.setMouseTracking(True)
+        self.detection_table.viewport().setMouseTracking(True)
+        self.detection_table.verticalHeader().setDefaultSectionSize(28)
+        self.detection_table.setHorizontalScrollMode(QTableView.ScrollPerPixel)
+        self.detection_table.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.detection_table.setStyleSheet(_DETECTION_TABLE_STYLE)
+        self.detection_table.setItemDelegate(DetectionTableDelegate(self.detection_table))
+        self.detection_table.selectionModel().selectionChanged.connect(self._handle_selected_detection)
+        detections_layout.addWidget(self.detection_table, 1)
+
+        button_row = QHBoxLayout()
+        button_row.setSpacing(4)
+        self.confirm_button = QPushButton("确认")
+        self.confirm_button.clicked.connect(self.confirm_selected_detection)
+        button_row.addWidget(self.confirm_button)
+
+        self.ignore_button = QPushButton("忽略")
+        self.ignore_button.clicked.connect(self.ignore_selected_detection)
+        button_row.addWidget(self.ignore_button)
+
+        self.reset_button = QPushButton("重置")
+        self.reset_button.clicked.connect(self.reset_selected_detection)
+        button_row.addWidget(self.reset_button)
+        detections_layout.addLayout(button_row)
+
+        batch_row = QHBoxLayout()
+        batch_row.setSpacing(4)
+        self.batch_confirm_noise_button = QPushButton("全确认冗余")
+        self.batch_confirm_noise_button.setToolTip("将所有冗余识别结果批量设为已确认")
+        self.batch_confirm_noise_button.clicked.connect(
+            lambda: self._batch_change_status(DetectionKind.NOISE, DetectionStatus.CONFIRMED)
+        )
+        batch_row.addWidget(self.batch_confirm_noise_button)
+
+        self.batch_ignore_chapter_button = QPushButton("全忽略章节")
+        self.batch_ignore_chapter_button.setToolTip("将所有章节识别结果批量设为已忽略")
+        self.batch_ignore_chapter_button.clicked.connect(
+            lambda: self._batch_change_status(DetectionKind.CHAPTER, DetectionStatus.IGNORED)
+        )
+        batch_row.addWidget(self.batch_ignore_chapter_button)
+
+        self.batch_reset_all_button = QPushButton("重置全部")
+        self.batch_reset_all_button.setToolTip("将所有识别结果重置为待处理")
+        self.batch_reset_all_button.clicked.connect(self._batch_reset_all)
+        batch_row.addWidget(self.batch_reset_all_button)
+        detections_layout.addLayout(batch_row)
+
+        layout.addWidget(detections_group, 4)
+
+        editor_group = QGroupBox("内容修改", self)
+        editor_layout = QVBoxLayout(editor_group)
+        editor_layout.setContentsMargins(8, 12, 8, 8)
+        editor_layout.setSpacing(6)
+
+        self.editor_status_label = QLabel("点击内容预览中的任意一行后，可在这里编辑、删除或在下方新增一行。")
+        self.editor_status_label.setWordWrap(True)
+        self.editor_status_label.setVisible(False)
+        editor_layout.addWidget(self.editor_status_label)
+
+        current_line_row = QHBoxLayout()
+        self.editor_current_line_label = QLabel("当前行：未选中")
+        current_line_row.addWidget(self.editor_current_line_label)
+        current_line_row.addStretch(1)
+        self.undo_edit_button = QPushButton("撤销上一步")
+        self.undo_edit_button.clicked.connect(self.undo_last_edit)
+        current_line_row.addWidget(self.undo_edit_button)
+        editor_layout.addLayout(current_line_row)
+
+        self.editor_paragraph_input = QPlainTextEdit(self)
+        self.editor_paragraph_input.setPlaceholderText("这里编辑当前选中行的内容")
+        self.editor_paragraph_input.setMinimumHeight(80)
+        self.editor_paragraph_input.setMaximumHeight(80)
+        self.editor_paragraph_input.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.editor_paragraph_input.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        editor_layout.addWidget(self.editor_paragraph_input)
+
+        paragraph_button_row = QHBoxLayout()
+        self.save_paragraph_button = QPushButton("保存当前行")
+        self.save_paragraph_button.clicked.connect(self.save_current_paragraph)
+        paragraph_button_row.addWidget(self.save_paragraph_button)
+
+        self.insert_paragraph_button = QPushButton("在下方新增一行")
+        self.insert_paragraph_button.clicked.connect(self.insert_paragraph_below)
+        paragraph_button_row.addWidget(self.insert_paragraph_button)
+
+        self.delete_paragraph_button = QPushButton("删除当前行")
+        self.delete_paragraph_button.clicked.connect(self.delete_current_paragraph)
+        paragraph_button_row.addWidget(self.delete_paragraph_button)
+        editor_layout.addLayout(paragraph_button_row)
+
+        bulk_button_row = QHBoxLayout()
+        self.edit_section_button = QPushButton("整段编辑")
+        self.edit_section_button.setToolTip("把当前所在章节作为多行文本整体编辑，保存后整段替换")
+        self.edit_section_button.clicked.connect(self.edit_current_section)
+        bulk_button_row.addWidget(self.edit_section_button)
+
+        self.delete_selected_button = QPushButton("删除选中行")
+        self.delete_selected_button.setToolTip("删除原文预览中选中的多行（按住 Ctrl/Shift 可多选）")
+        self.delete_selected_button.clicked.connect(self.delete_selected_lines)
+        bulk_button_row.addWidget(self.delete_selected_button)
+
+        self.add_ai_sample_button = QPushButton("加入样例")
+        self.add_ai_sample_button.setToolTip("把原文预览中选中的多行加入 AI生成规则样例篮")
+        self.add_ai_sample_button.clicked.connect(self.add_ai_regex_samples)
+        bulk_button_row.addWidget(self.add_ai_sample_button)
+
+        self.clear_ai_samples_button = QPushButton("清空样例")
+        self.clear_ai_samples_button.setToolTip("清空 AI生成规则样例篮")
+        self.clear_ai_samples_button.clicked.connect(self.clear_ai_regex_samples)
+        bulk_button_row.addWidget(self.clear_ai_samples_button)
+        editor_layout.addLayout(bulk_button_row)
+
+        self.ai_sample_summary_label = QLabel("AI规则样例 0 条")
+        self.ai_sample_summary_label.setStyleSheet(f"color: {tokens.TEXT_SECONDARY}; font-size: 12px;")
+        editor_layout.addWidget(self.ai_sample_summary_label)
+
+        layout.addWidget(editor_group, 1)
+
+        return panel
+
+    def _init_empty_document(self) -> None:
+        self.document_state = DocumentState.empty()
+        self.undo_stack.clear()
+        self.clear_ai_regex_samples(silent=True)
+        self._show_placeholder_previews("请打开文件以开始")
+        self._clear_diagnostics("诊断：请先打开文件并扫描。")
+
+    def open_txt_file(self) -> None:
+        if self._busy:
+            return
+
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "打开文件",
+            "",
+            "支持的格式 (*.txt *.epub);;文本文件 (*.txt);;EPUB 文件 (*.epub);;所有文件 (*.*)",
+        )
+        if not file_path:
+            return
+
+        self.undo_stack.clear()
+        self.source_focus_line = 1
+        self.result_focus_source_line = 1
+
+        p = Path(file_path)
+        if p.suffix.lower() == ".epub":
+            self._set_busy(True, "正在读取 EPUB，请稍候...")
+            self._show_placeholder_previews("正在读取 EPUB，请稍候...")
+            self._clear_result_outline("正在读取 EPUB，请稍候...")
+            self.processed_document = None
+            try:
+                document, chapter_hints = EpubReader().read(p)
+            except Exception as exc:
+                self._set_busy(False, "")
+                QMessageBox.critical(self, "读取失败", f"无法读取 EPUB 文件：{exc}")
+                return
+            self.pending_scan_focus_line = 1
+            task = ScanTask(
+                document=document,
+                detect_chapter=self.detect_chapter_checkbox.isChecked(),
+                detect_noise=self.detect_ads_checkbox.isChecked(),
+                chapter_hints=chapter_hints if self.detect_chapter_checkbox.isChecked() else None,
+                chapter_rules=self.rule_set.chapter_rules,
+                noise_rules=self.rule_set.noise_rules,
+            )
+            task.signals.finished.connect(self._handle_scan_finished)
+            task.signals.error.connect(self._handle_task_error)
+            self._active_tasks.append(task)
+            self.thread_pool.start(task)
+        else:
+            self._start_scan_task(source_path=p, focus_line=1)
+
+    def refresh_detection_results(self) -> None:
+        if self._busy:
+            return
+        if not self.document_state.lines:
+            QMessageBox.information(self, "没有文档", "请先打开 TXT 文件。")
+            return
+        self._start_scan_task(document=self.document_state, focus_line=self.source_focus_line)
+
+    def apply_layout(self) -> None:
+        if self._busy:
+            return
+        if not self.document_state.lines:
+            QMessageBox.information(self, "没有文档", "请先打开 TXT 文件，再执行整理。")
+            return
+
+        options = LayoutOptions(
+            collapse_blank_lines=self.cleanup_blank_lines_checkbox.isChecked(),
+            normalize_indent=self.normalize_indent_checkbox.isChecked(),
+            split_long_lines=self.split_long_lines_checkbox.isChecked(),
+            normalize_chapter_title=self.normalize_chapter_title_checkbox.isChecked(),
+            force_normalize=self.force_normalize_checkbox.isChecked(),
+            renumber_chapters=self.renumber_chapters_checkbox.isChecked(),
+            force_prefix_numbering=self.force_prefix_numbering_checkbox.isChecked(),
+            convert_chinese=self.convert_chinese_combo.currentData() or "",
+            decode_html_entities=self.decode_html_checkbox.isChecked(),
+            strip_invisible_chars=self.strip_invisible_checkbox.isChecked(),
+            nfkc_normalize=self.strip_invisible_checkbox.isChecked(),
+            remove_cjk_spaces=self.remove_cjk_spaces_checkbox.isChecked(),
+        )
+        self._set_busy(True, "正在执行整理，请稍候...")
+
+        task = LayoutTask(
+            document=self.document_state,
+            detections=self.detections,
+            options=options,
+            replace_rules=self.rule_set.replace_rules or None,
+        )
+        task.signals.finished.connect(self._handle_layout_finished)
+        task.signals.error.connect(self._handle_task_error)
+        self._active_tasks.append(task)
+        self.thread_pool.start(task)
+
+    def export_txt(self) -> None:
+        if self._busy:
+            return
+        if self.processed_document is None:
+            QMessageBox.information(self, "尚未整理", "请先执行整理，再导出 TXT。")
+            return
+
+        default_name = "整理后.txt"
+        if self.document_state.source_path is not None:
+            default_name = f"{self.document_state.source_path.stem}_整理后.txt"
+
+        save_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "导出 TXT 文件",
+            str(Path.cwd() / default_name),
+            "文本文件 (*.txt);;所有文件 (*.*)",
+        )
+        if not save_path:
+            return
+
+        Path(save_path).write_text(self.processed_document.text, encoding="utf-8")
+        self.statusBar().showMessage(f"已导出整理结果：{save_path}")
+
+    def show_rules_dialog(self) -> None:
+        dialog = RuleManagerDialog(self.rule_set, parent=self)
+        if dialog.exec() == QDialog.Accepted:
+            self.rule_set = dialog.rule_set
+            self.rule_store.save(self.rule_set)
+            if self.document_state.lines:
+                self.refresh_detection_results()
+
+    def confirm_selected_detection(self) -> None:
+        self._change_selected_detection_status(DetectionStatus.CONFIRMED)
+
+    def ignore_selected_detection(self) -> None:
+        self._change_selected_detection_status(DetectionStatus.IGNORED)
+
+    def reset_selected_detection(self) -> None:
+        self._change_selected_detection_status(DetectionStatus.PENDING)
+
+    def _batch_change_status(self, kind: DetectionKind, new_status: DetectionStatus) -> None:
+        changed = False
+        for item in self.detections:
+            if item.kind == kind and item.status != new_status:
+                previous_status = item.status
+                item.status = new_status
+                self._update_detection_counters(item, previous_status, new_status)
+                changed = True
+        if not changed:
+            return
+        self.processed_document = None
+        self.detection_table_model.set_detections(self.detections)
+        self._render_source_preview(preserve_view=True)
+        self._clear_result_outline("识别状态已批量更新，如需查看整理结果请重新执行整理。")
+        self._refresh_diagnostics()
+        self._refresh_summary_labels()
+
+    def _batch_reset_all(self) -> None:
+        changed = False
+        for item in self.detections:
+            if item.status != DetectionStatus.PENDING:
+                previous_status = item.status
+                item.status = DetectionStatus.PENDING
+                self._update_detection_counters(item, previous_status, DetectionStatus.PENDING)
+                changed = True
+        if not changed:
+            return
+        self.processed_document = None
+        self.detection_table_model.set_detections(self.detections)
+        self._render_source_preview(preserve_view=True)
+        self._clear_result_outline("已全部重置，如需查看整理结果请重新执行整理。")
+        self._refresh_diagnostics()
+        self._refresh_summary_labels()
+
+    def _change_selected_detection_status(self, new_status: DetectionStatus) -> None:
+        row, detection = self._get_selected_detection()
+        if detection is None:
+            return
+        if detection.status == new_status:
+            return
+
+        previous_status = detection.status
+        detection.status = new_status
+        self._update_detection_counters(detection, previous_status, new_status)
+        self.processed_document = None
+        self.detection_table_model.refresh_row(row)
+        self._render_source_preview(preserve_view=True)
+        self._clear_result_outline("识别状态已更新，如需查看整理后的章节和正文，请重新执行整理。")
+        self._refresh_diagnostics()
+        self._refresh_editor_panel()
+        self._refresh_summary_labels()
+        self._select_detection_source_row(row)
+
+    def _start_scan_task(
+        self,
+        *,
+        source_path: Path | None = None,
+        document: DocumentState | None = None,
+        focus_line: int | None = None,
+        chapter_hints: list[DetectionItem] | None = None,
+    ) -> None:
+        self.clear_ai_regex_samples(silent=True)
+        if focus_line is not None:
+            self.pending_scan_focus_line = focus_line
+        self._set_busy(True, "正在读取并扫描文本，请稍候...")
+        self._show_placeholder_previews("正在读取并扫描文本，请稍候...")
+        self._clear_result_outline("正在扫描文本，请稍候...")
+        self.processed_document = None
+
+        task = ScanTask(
+            source_path=source_path,
+            document=document,
+            detect_chapter=self.detect_chapter_checkbox.isChecked(),
+            detect_noise=self.detect_ads_checkbox.isChecked(),
+            chapter_hints=chapter_hints,
+            chapter_rules=self.rule_set.chapter_rules,
+            noise_rules=self.rule_set.noise_rules,
+        )
+        task.signals.finished.connect(self._handle_scan_finished)
+        task.signals.error.connect(self._handle_task_error)
+        self._active_tasks.append(task)
+        self.thread_pool.start(task)
+
+    def _set_busy(self, busy: bool, message: str) -> None:
+        self._busy = busy
+        self.open_action.setEnabled(not busy)
+        self.scan_action.setEnabled(not busy)
+        self.apply_action.setEnabled(not busy)
+        self.export_action.setEnabled(not busy)
+        self.rules_action.setEnabled(not busy)
+        self.detect_chapter_checkbox.setEnabled(not busy)
+        self.detect_ads_checkbox.setEnabled(not busy)
+        self.cleanup_blank_lines_checkbox.setEnabled(not busy)
+        self.normalize_indent_checkbox.setEnabled(not busy)
+        self.convert_chinese_combo.setEnabled(not busy)
+        self.strip_invisible_checkbox.setEnabled(not busy)
+        self.decode_html_checkbox.setEnabled(not busy)
+        self.remove_cjk_spaces_checkbox.setEnabled(not busy)
+        self.confirm_button.setEnabled(not busy)
+        self.ignore_button.setEnabled(not busy)
+        self.reset_button.setEnabled(not busy)
+        self.batch_confirm_noise_button.setEnabled(not busy)
+        self.batch_ignore_chapter_button.setEnabled(not busy)
+        self.batch_reset_all_button.setEnabled(not busy)
+        self.chapter_list.setEnabled(not busy)
+        self.detection_table.setEnabled(not busy)
+        self.chapter_search_input.setEnabled(not busy)
+        self.result_outline_search_input.setEnabled(not busy)
+        self.detection_search_input.setEnabled(not busy)
+        self.editor_paragraph_input.setEnabled(not busy)
+        self.undo_edit_button.setEnabled((not busy) and bool(self.undo_stack))
+        self.save_paragraph_button.setEnabled(not busy)
+        self.insert_paragraph_button.setEnabled(not busy)
+        self.delete_paragraph_button.setEnabled(not busy)
+        self.edit_section_button.setEnabled(not busy)
+        self.delete_selected_button.setEnabled(not busy)
+        self.add_ai_sample_button.setEnabled(not busy)
+        self.clear_ai_samples_button.setEnabled((not busy) and bool(self.ai_regex_samples))
+        self.ai_detect_action.setEnabled(not busy)
+        self.ai_settings_action.setEnabled(not busy)
+        self.statusBar().showMessage(message)
+
+    @staticmethod
+    def _carry_over_statuses(
+        old_detections: list[DetectionItem],
+        new_detections: list[DetectionItem],
+    ) -> None:
+        """Re-apply prior confirm/ignore decisions onto a freshly scanned detection list.
+
+        Matching is by (kind, text) so decisions survive line-number shifts caused by
+        edits. Duplicate texts are consumed in line order via a queue, giving a stable
+        mapping when several lines share the same content. Only non-pending statuses are
+        carried; pending is the default for any unmatched new item.
+        """
+        carried: dict[tuple, deque] = defaultdict(deque)
+        for item in sorted(old_detections, key=lambda d: d.line_number):
+            if item.status != DetectionStatus.PENDING:
+                carried[(item.kind, item.text)].append(item.status)
+        if not carried:
+            return
+        for item in sorted(new_detections, key=lambda d: d.line_number):
+            queue = carried.get((item.kind, item.text))
+            if queue:
+                item.status = queue.popleft()
+
+    def _handle_scan_finished(self, document: DocumentState, detections: list[DetectionItem]) -> None:
+        previous_detections = self.detections
+        self.document_state = document
+        self.detections = detections
+        self.processed_document = None
+
+        # carry over the user's confirm/ignore decisions from the previous scan
+        self._carry_over_statuses(previous_detections, self.detections)
+
+        # annotate duplicate chapter titles
+        annotate_duplicates(self.detections)
+
+        # auto-confirm noise if option is enabled (only touches items still pending)
+        if self.auto_confirm_noise_checkbox.isChecked():
+            for item in self.detections:
+                if item.kind == DetectionKind.NOISE and item.status == DetectionStatus.PENDING:
+                    item.status = DetectionStatus.CONFIRMED
+
+        max_line = max(1, len(document.lines))
+        focus_line = max(1, min(self.pending_scan_focus_line, max_line))
+        self.source_focus_line = focus_line
+        self.result_focus_source_line = focus_line
+        self.current_paragraph_line = focus_line
+        self._rebuild_detection_caches()
+        self._populate_chapter_list()
+        self.detection_table_model.set_detections(self.detections)
+        self._update_detection_filter_summary()
+        self._render_source_preview()
+        self._refresh_editor_panel()
+        self._clear_result_outline("扫描完成。执行整理后，这里会显示整理后的章节速览。")
+        self._refresh_diagnostics()
+        self._refresh_summary_labels()
+        self._ensure_detection_selection()
+        self._set_busy(False, f"扫描完成：共 {len(document.lines)} 行，识别到 {len(detections)} 条结果。")
+        self._refresh_editor_panel()
+        self._active_tasks.clear()
+
+    def _handle_layout_finished(self, processed_document: ProcessedDocument) -> None:
+        self.processed_document = processed_document
+        self.preview_tabs.setCurrentWidget(self.result_outline_tab)
+        self._populate_result_outline()
+        self._refresh_summary_labels()
+        self._set_busy(False, "整理完成。")
+        self._active_tasks.clear()
+
+    def _handle_task_error(self, message: str) -> None:
+        self._set_busy(False, "操作失败。")
+        self._active_tasks.clear()
+        QMessageBox.critical(self, "处理失败", message)
+
+    def show_ai_settings_dialog(self) -> None:
+        if self._busy:
+            return
+        dialog = AiSettingsDialog(self.ai_settings, self)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        new_settings = dialog.result_settings()
+        if new_settings is None:
+            return
+        self.ai_settings = new_settings
+        try:
+            self.settings_store.save(new_settings)
+        except Exception as exc:
+            QMessageBox.warning(self, "保存失败", f"AI 设置未能保存到本地：{exc}")
+            return
+        self.statusBar().showMessage("AI 设置已保存。")
+
+    def add_ai_regex_samples(self) -> None:
+        if self._busy:
+            return
+        if not self.document_state.lines:
+            QMessageBox.information(self, "没有文档", "请先打开文件，再加入样例。")
+            return
+
+        selected_lines = self._selected_source_line_numbers()
+        if not selected_lines:
+            QMessageBox.information(
+                self,
+                "未选择样例",
+                "请先在原文预览中选中要加入样例篮的行（按住 Ctrl/Shift 可多选）。",
+            )
+            return
+
+        added = 0
+        skipped_blank = 0
+        for line_number in selected_lines:
+            if not (1 <= line_number <= len(self.document_state.lines)):
+                continue
+            text = self.document_state.lines[line_number - 1].strip()
+            if not text:
+                skipped_blank += 1
+                continue
+            if line_number not in self.ai_regex_samples:
+                added += 1
+            self.ai_regex_samples[line_number] = text
+
+        self._update_ai_regex_sample_summary()
+        if added:
+            self.statusBar().showMessage(
+                f"已加入 {added} 条 AI 规则样例，当前共 {len(self.ai_regex_samples)} 条。"
+            )
+        elif skipped_blank:
+            self.statusBar().showMessage("选中内容为空行，未加入 AI 规则样例。")
+        else:
+            self.statusBar().showMessage(f"选中行已在样例篮中，当前共 {len(self.ai_regex_samples)} 条。")
+
+    def clear_ai_regex_samples(self, *, silent: bool = False) -> None:
+        self.ai_regex_samples.clear()
+        self._update_ai_regex_sample_summary()
+        if not silent:
+            self.statusBar().showMessage("已清空 AI 规则样例。")
+
+    def _valid_ai_regex_sample_lines(self) -> list[int]:
+        valid: dict[int, str] = {}
+        for line_number in sorted(self.ai_regex_samples):
+            if not (1 <= line_number <= len(self.document_state.lines)):
+                continue
+            text = self.document_state.lines[line_number - 1].strip()
+            if text:
+                valid[line_number] = text
+        if len(valid) != len(self.ai_regex_samples):
+            self.ai_regex_samples = valid
+            self._update_ai_regex_sample_summary()
+        return sorted(valid)
+
+    def _update_ai_regex_sample_summary(self) -> None:
+        count = len(self.ai_regex_samples)
+        if hasattr(self, "ai_sample_summary_label"):
+            self.ai_sample_summary_label.setText(f"AI规则样例 {count} 条")
+        if hasattr(self, "clear_ai_samples_button"):
+            self.clear_ai_samples_button.setEnabled((not self._busy) and count > 0)
+
+    def _show_source_preview_context_menu(self, pos) -> None:
+        if not self.document_state.lines:
+            return
+
+        index = self.source_preview_view.indexAt(pos)
+        selection_model = self.source_preview_view.selectionModel()
+        if index.isValid() and selection_model is not None and not selection_model.isSelected(index):
+            selection_model.setCurrentIndex(index, QItemSelectionModel.ClearAndSelect)
+
+        selected_lines = self._selected_source_line_numbers()
+        has_samples = bool(self.ai_regex_samples)
+
+        menu = QMenu(self)
+        add_sample_action = menu.addAction("加入样例")
+        generate_action = menu.addAction("AI生成规则")
+        menu.addSeparator()
+        delete_action = menu.addAction("删除选中行")
+        clear_samples_action = menu.addAction("清空样例")
+
+        add_sample_action.setEnabled((not self._busy) and bool(selected_lines))
+        generate_action.setEnabled((not self._busy) and (bool(selected_lines) or has_samples))
+        delete_action.setEnabled((not self._busy) and bool(selected_lines))
+        clear_samples_action.setEnabled((not self._busy) and has_samples)
+
+        chosen = menu.exec(self.source_preview_view.viewport().mapToGlobal(pos))
+        if chosen == add_sample_action:
+            self.add_ai_regex_samples()
+        elif chosen == generate_action:
+            self.run_ai_regex_generation()
+        elif chosen == delete_action:
+            self.delete_selected_lines()
+        elif chosen == clear_samples_action:
+            self.clear_ai_regex_samples()
+
+    def _confirm_ai_regex_samples(self, selected_lines: list[int], sample_source: str) -> tuple[str, list[tuple[str, str]]] | None:
+        dialog = QDialog(self)
+        dialog.setWindowTitle("确认 AI生成规则样例")
+        dialog.resize(780, 620)
+
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(10)
+
+        label = QLabel(f"将使用{sample_source}中的 {len(selected_lines)} 条样例发送给 AI。")
+        label.setWordWrap(True)
+        layout.addWidget(label)
+
+        rule_type_row = QHBoxLayout()
+        rule_type_row.addWidget(QLabel("生成类型"))
+        rule_type_combo = QComboBox(dialog)
+        rule_type_combo.addItem("冗余内容规则", "noise")
+        rule_type_combo.addItem("章节标题规则", "chapter")
+        rule_type_combo.addItem("替换规则", "replace")
+        rule_type_row.addWidget(rule_type_combo, 1)
+        layout.addLayout(rule_type_row)
+
+        preview = QPlainTextEdit(dialog)
+        preview.setReadOnly(True)
+        preview.setPlainText(self._build_ai_regex_sample_preview_text(selected_lines))
+        layout.addWidget(preview, 1)
+
+        replace_table = QTableWidget(dialog)
+        replace_table.setColumnCount(2)
+        replace_table.setHorizontalHeaderLabels(["原文本", "替换后"])
+        replace_table.verticalHeader().setVisible(False)
+        replace_table.setColumnWidth(0, 360)
+        replace_table.setColumnWidth(1, 320)
+        replace_table.setRowCount(len(selected_lines))
+        for row_index, line_number in enumerate(selected_lines):
+            text = ""
+            if 1 <= line_number <= len(self.document_state.lines):
+                text = self.document_state.lines[line_number - 1].strip()
+            replace_table.setItem(row_index, 0, QTableWidgetItem(text))
+            replace_table.setItem(row_index, 1, QTableWidgetItem(""))
+        replace_table.setVisible(False)
+        layout.addWidget(replace_table, 1)
+
+        replace_hint = QLabel("行内广告或水印请把“原文本”改成要处理的片段；删除片段时“替换后”留空。", dialog)
+        replace_hint.setWordWrap(True)
+        replace_hint.setStyleSheet(f"color: {tokens.TEXT_SECONDARY}; font-size: 12px;")
+        replace_hint.setVisible(False)
+        layout.addWidget(replace_hint)
+
+        def sync_rule_type_ui() -> None:
+            is_replace = rule_type_combo.currentData() == "replace"
+            preview.setVisible(not is_replace)
+            replace_table.setVisible(is_replace)
+            replace_hint.setVisible(is_replace)
+
+        def collect_replacement_samples() -> list[tuple[str, str]]:
+            samples: list[tuple[str, str]] = []
+            for row in range(replace_table.rowCount()):
+                before = self._table_text(replace_table, row, 0)
+                after = self._table_text(replace_table, row, 1, strip=False)
+                if before:
+                    samples.append((before, after))
+            return samples
+
+        rule_type_combo.currentIndexChanged.connect(sync_rule_type_ui)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, dialog)
+        buttons.button(QDialogButtonBox.Ok).setText("执行")
+        buttons.button(QDialogButtonBox.Cancel).setText("取消")
+
+        def accept_dialog() -> None:
+            if rule_type_combo.currentData() == "replace" and not collect_replacement_samples():
+                QMessageBox.information(dialog, "缺少替换样例", "请至少填写一条原文本。")
+                return
+            dialog.accept()
+
+        buttons.accepted.connect(accept_dialog)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+
+        if dialog.exec() != QDialog.Accepted:
+            return None
+        rule_type = rule_type_combo.currentData() or "noise"
+        return rule_type, collect_replacement_samples() if rule_type == "replace" else []
+
+    @staticmethod
+    def _table_text(table: QTableWidget, row: int, column: int, *, strip: bool = True) -> str:
+        item = table.item(row, column)
+        if item is None:
+            return ""
+        text = item.text()
+        return text.strip() if strip else text
+
+    def _build_ai_regex_sample_preview_text(self, selected_lines: list[int]) -> str:
+        preview_lines: list[str] = []
+        for line_number in selected_lines:
+            if not (1 <= line_number <= len(self.document_state.lines)):
+                continue
+            text = self.document_state.lines[line_number - 1].strip()
+            if text:
+                preview_lines.append(f"第 {line_number} 行：{text}")
+        return "\n".join(preview_lines)
+
+    def run_ai_regex_generation(self) -> None:
+        if self._busy:
+            return
+        if not self.document_state.lines:
+            QMessageBox.information(self, "没有文档", "请先打开文件，再使用 AI生成规则。")
+            return
+        if not (self.ai_settings.enabled and self.ai_settings.is_configured()):
+            QMessageBox.information(
+                self,
+                "未配置 AI",
+                "请先在「AI 设置」里启用并填写接口地址和模型名。",
+            )
+            return
+
+        selected_lines = self._valid_ai_regex_sample_lines()
+        using_sample_basket = bool(selected_lines)
+        if not selected_lines:
+            selected_lines = self._selected_source_line_numbers()
+        if not selected_lines:
+            QMessageBox.information(
+                self,
+                "未选择样例",
+                "请先在原文预览中选中样例行，或先用「加入样例」收集跨章节样例。",
+            )
+            return
+
+        self._pending_ai_regex_lines = selected_lines
+        sample_source = "样例篮" if using_sample_basket else "当前选中行"
+        confirmed = self._confirm_ai_regex_samples(selected_lines, sample_source)
+        if confirmed is None:
+            self.statusBar().showMessage("已取消 AI生成规则。")
+            return
+        rule_type, replacement_samples = confirmed
+        self._pending_ai_rule_type = rule_type
+        self._pending_ai_replacement_samples = replacement_samples
+        self._set_busy(True, f"正在调用 AI生成规则...（{sample_source} {len(selected_lines)} 条）")
+        self._ai_progress = QProgressDialog("正在调用 AI生成规则…", "取消", 0, 0, self)
+        self._ai_progress.setCancelButton(None)
+        self._ai_progress.setWindowTitle("AI生成规则")
+        self._ai_progress.setWindowModality(Qt.WindowModal)
+        self._ai_progress.setMinimumDuration(0)
+        self._ai_progress.setAutoClose(False)
+        self._ai_progress.setAutoReset(False)
+        self._ai_progress.show()
+
+        task = AiRegexTask(
+            document=self.document_state,
+            settings=self.ai_settings,
+            rule_type=rule_type,
+            selected_line_numbers=selected_lines,
+            existing_rules=(
+                self.rule_set.chapter_rules
+                if rule_type == "chapter"
+                else self.rule_set.replace_rules
+                if rule_type == "replace"
+                else self.rule_set.noise_rules
+            ),
+            replacement_samples=replacement_samples,
+        )
+        task.signals.finished.connect(self._handle_ai_regex_finished)
+        task.signals.error.connect(self._handle_ai_regex_error)
+        self._active_tasks.append(task)
+        self.thread_pool.start(task)
+
+    def _close_ai_progress(self) -> None:
+        if self._ai_progress is not None:
+            self._ai_progress.close()
+            self._ai_progress = None
+
+    def _handle_ai_regex_finished(self, generated_rules: list) -> None:
+        self._close_ai_progress()
+        self._active_tasks.clear()
+        self._set_busy(False, f"AI 已生成 {len(generated_rules)} 条规则，等待确认。")
+
+        chapter_lines = {
+            item.line_number for item in self.detections if item.kind == DetectionKind.CHAPTER
+        }
+        noise_lines = {
+            item.line_number for item in self.detections if item.kind == DetectionKind.NOISE
+        }
+        dialog = AiRegexReviewDialog(
+            rules=generated_rules,
+            rule_type=self._pending_ai_rule_type,
+            document=self.document_state,
+            selected_line_numbers=self._pending_ai_regex_lines,
+            chapter_line_numbers=chapter_lines,
+            noise_line_numbers=noise_lines,
+            replacement_samples=self._pending_ai_replacement_samples,
+            parent=self,
+        )
+        if dialog.exec() != QDialog.Accepted:
+            self.statusBar().showMessage("已取消保存 AI生成规则。")
+            return
+
+        new_rules = dialog.accepted_rules
+        if not new_rules:
+            self.statusBar().showMessage("没有保存新的规则。")
+            return
+
+        if self._pending_ai_rule_type == "chapter":
+            self.rule_set.chapter_rules.extend(new_rules)
+        elif self._pending_ai_rule_type == "replace":
+            self.rule_set.replace_rules.extend(new_rules)
+        else:
+            self.rule_set.noise_rules.extend(new_rules)
+        try:
+            self.rule_store.save(self.rule_set)
+        except Exception as exc:
+            QMessageBox.warning(self, "保存失败", f"AI生成规则未能保存到本地：{exc}")
+            return
+
+        if self._pending_ai_rule_type == "replace":
+            self.processed_document = None
+            self.clear_ai_regex_samples(silent=True)
+            self._clear_result_outline("已保存替换规则，请重新执行整理以查看效果。")
+            self.statusBar().showMessage(f"已保存 {len(new_rules)} 条替换规则，执行整理时生效。")
+        else:
+            self.statusBar().showMessage(f"已保存 {len(new_rules)} 条 AI生成规则，正在重新扫描。")
+            self.refresh_detection_results()
+
+    def _handle_ai_regex_error(self, message: str) -> None:
+        self._close_ai_progress()
+        self._active_tasks.clear()
+        self._set_busy(False, "AI生成规则失败。")
+        show_scrollable_error(self, "AI生成规则失败", message)
+
+    def _selected_source_line_numbers(self) -> list[int]:
+        selection_model = self.source_preview_view.selectionModel()
+        if selection_model is None:
+            return []
+
+        line_numbers: set[int] = set()
+        for index in selection_model.selectedIndexes():
+            row = self.source_preview_model.row_at(index.row())
+            if row is not None:
+                line_numbers.add(row.line_number)
+        return sorted(line_numbers)
+
+    def _get_selected_detection(self) -> tuple[int, DetectionItem | None]:
+        selection_model = self.detection_table.selectionModel()
+        if selection_model is None:
+            return -1, None
+
+        indexes = selection_model.selectedRows()
+        if not indexes:
+            QMessageBox.information(self, "需要先选择", "请先在识别结果中选中一条记录。")
+            return -1, None
+
+        row = self.detection_filter_proxy_model.mapToSource(indexes[0]).row()
+        return row, self.detection_table_model.detection_at(row)
+
+    def _handle_selected_chapter(self, row: int) -> None:
+        if row < 0:
+            return
+        item = self.chapter_list.item(row)
+        if item is None:
+            return
+        line_number = item.data(Qt.UserRole)
+        if isinstance(line_number, int):
+            self.source_focus_line = line_number
+            self.result_focus_source_line = line_number
+            self.current_paragraph_line = line_number
+            self._render_source_preview(preserve_view=True)
+            self._refresh_editor_panel()
+            self.preview_tabs.setCurrentWidget(self.source_preview_tab)
+
+    def _handle_selected_detection(self, *_args) -> None:
+        selection_model = self.detection_table.selectionModel()
+        if selection_model is None:
+            return
+
+        indexes = selection_model.selectedRows()
+        if not indexes:
+            return
+
+        row = self.detection_filter_proxy_model.mapToSource(indexes[0]).row()
+        detection = self.detection_table_model.detection_at(row)
+        if detection is None:
+            return
+
+        self.source_focus_line = detection.line_number
+        self.result_focus_source_line = detection.line_number
+        self.current_paragraph_line = detection.line_number
+        self._render_source_preview(preserve_view=True)
+        self._refresh_editor_panel()
+        self.preview_tabs.setCurrentWidget(self.source_preview_tab)
+
+    def _handle_source_preview_clicked(self, index: QModelIndex) -> None:
+        row = self.source_preview_model.row_at(index.row())
+        if row is None:
+            return
+        # When the user is building a multi-line selection (Ctrl/Shift+click),
+        # leave the native selection alone — re-rendering would collapse it back
+        # to a single row. The batch-delete reads selectedIndexes() directly.
+        if QGuiApplication.keyboardModifiers() & (Qt.ControlModifier | Qt.ShiftModifier):
+            return
+        self._focus_line_for_edit(row.line_number, switch_to_source_preview=True)
+
+    def _focus_line_for_edit(self, line_number: int, *, switch_to_source_preview: bool) -> None:
+        max_line = max(1, len(self.document_state.lines))
+        line_number = max(1, min(line_number, max_line))
+
+        self.source_focus_line = line_number
+        self.result_focus_source_line = line_number
+        self.current_paragraph_line = line_number
+        self._render_source_preview(preserve_view=True)
+        self._refresh_editor_panel()
+        if switch_to_source_preview:
+            self.preview_tabs.setCurrentWidget(self.source_preview_tab)
+
+    def _rebuild_detection_caches(self) -> None:
+        self.detections_by_line = defaultdict(list)
+        self.chapter_sections = self.editor_service.build_sections(self.document_state, self.detections)
+        self.chapter_titles_for_output = set()
+        self.chapter_count = 0
+        self.noise_count = 0
+        self.pending_count = 0
+
+        for item in self.detections:
+            self.detections_by_line[item.line_number].append(item)
+
+            if item.kind == DetectionKind.CHAPTER:
+                self.chapter_count += 1
+                if item.status != DetectionStatus.IGNORED:
+                    self.chapter_titles_for_output.add(item.text.strip())
+            else:
+                self.noise_count += 1
+
+            if item.status == DetectionStatus.PENDING:
+                self.pending_count += 1
+
+    def _update_detection_counters(
+        self,
+        detection: DetectionItem,
+        previous_status: DetectionStatus,
+        new_status: DetectionStatus,
+    ) -> None:
+        if previous_status == DetectionStatus.PENDING and new_status != DetectionStatus.PENDING:
+            self.pending_count -= 1
+        elif previous_status != DetectionStatus.PENDING and new_status == DetectionStatus.PENDING:
+            self.pending_count += 1
+
+        if detection.kind == DetectionKind.CHAPTER:
+            title = detection.text.strip()
+            if new_status == DetectionStatus.IGNORED:
+                self.chapter_titles_for_output.discard(title)
+            else:
+                self.chapter_titles_for_output.add(title)
+
+    def _populate_chapter_list(self) -> None:
+        self.chapter_list.blockSignals(True)
+        self.chapter_list.clear()
+
+        # 若存在前言section（第一章前有内容），在列表顶部插入入口
+        if self.chapter_sections and self.chapter_sections[0].title_line_number is None and len(self.chapter_sections) > 1:
+            prelude_sec = self.chapter_sections[0]
+            prelude_word_count = sum(len(self.document_state.lines[ln - 1].strip()) for ln in prelude_sec.body_line_numbers)
+            prelude_item = QListWidgetItem(f"前言\n{prelude_word_count:,} 字")
+            prelude_item.setData(Qt.UserRole, 1)
+            prelude_item.setData(Qt.UserRole + 1, "前言")
+            self.chapter_list.addItem(prelude_item)
+
+        section_by_line: dict[int, ChapterSection] = {}
+        for sec in self.chapter_sections:
+            if sec.title_line_number is not None:
+                section_by_line[sec.title_line_number] = sec
+
+        for item in self.detections:
+            if item.kind != DetectionKind.CHAPTER:
+                continue
+            sec = section_by_line.get(item.line_number)
+            if sec is not None:
+                word_count = sum(len(self.document_state.lines[ln - 1].strip()) for ln in sec.body_line_numbers if ln != sec.title_line_number)
+            else:
+                word_count = 0
+            label = f"第 {item.line_number} 行：{item.text}\n{word_count:,} 字"
+            list_item = QListWidgetItem(label)
+            list_item.setData(Qt.UserRole, item.line_number)
+            list_item.setData(Qt.UserRole + 1, item.text)
+            self.chapter_list.addItem(list_item)
+
+        self.chapter_list.blockSignals(False)
+        self._apply_chapter_list_filter()
+        # 填充完毕后手动同步焦点，确保无论 signal 是否触发预览都正确
+        self._handle_selected_chapter(self.chapter_list.currentRow())
+
+    def _populate_result_outline(self) -> None:
+        if self.processed_document is None:
+            self._clear_result_outline("执行整理后，这里会显示整理后的章节列表和正文摘录。")
+            return
+
+        chapters = self.processed_document.chapters
+        if not chapters:
+            self._clear_result_outline("整理完成，但没有可用于速览的章节标题。")
+            return
+
+        self.result_chapter_list.clear()
+
+        first_chapter_start = chapters[0].output_line_index
+        if first_chapter_start > 1:
+            preface_end = first_chapter_start - 1
+            preface_lines = self.processed_document.lines[:preface_end]
+            preface_content = "\n".join(preface_lines).strip()
+            if preface_content:
+                preface_word_count = sum(len(line.strip()) for line in preface_lines)
+                preface_item = QListWidgetItem(f"前言\n{preface_word_count:,} 字")
+                preface_item.setData(Qt.UserRole, 1)
+                preface_item.setData(Qt.UserRole + 1, "前言")
+                preface_item.setData(Qt.UserRole + 2, preface_content)
+                self.result_chapter_list.addItem(preface_item)
+
+        for chapter in chapters:
+            chapter_word_count = sum(len(line.strip()) for line in chapter.content_text.splitlines())
+            label = f"{chapter.title}\n{chapter_word_count:,} 字"
+            item = QListWidgetItem(label)
+            item.setData(Qt.UserRole, chapter.output_line_index)
+            item.setData(Qt.UserRole + 1, chapter.title)
+            item.setData(Qt.UserRole + 2, None)
+            self.result_chapter_list.addItem(item)
+
+        self._apply_result_outline_filter()
+
+    def _clear_result_outline(self, message: str) -> None:
+        self.result_chapter_list.clear()
+        self.result_outline_summary_label.setText("整理后章节：0")
+        self.result_chapter_preview.setHtml(
+            self._html_document(f"<div class='meta'>{escape(message)}</div>")
+        )
+
+    def _refresh_diagnostics(self) -> None:
+        if not self.document_state.lines:
+            self._clear_diagnostics("诊断：请先打开文件并扫描。")
+            return
+
+        items: list[DiagnosticItem] = []
+        items.extend(
+            self.rule_diagnostic_service.diagnose(
+                document=self.document_state,
+                detections=self.detections,
+                rule_set=self.rule_set,
+            )
+        )
+        items.extend(
+            self.chapter_diagnostic_service.diagnose(
+                document=self.document_state,
+                detections=self.detections,
+                sections=self.chapter_sections,
+            )
+        )
+        items.extend(
+            self.duplicate_diagnostic_service.diagnose(
+                document=self.document_state,
+                detections=self.detections,
+                sections=self.chapter_sections,
+            )
+        )
+        self.diagnostic_items = sorted(items, key=self._diagnostic_sort_key)
+        self._populate_diagnostics()
+
+    def _clear_diagnostics(self, message: str) -> None:
+        self.diagnostic_items = []
+        if hasattr(self, "diagnostics_table"):
+            self.diagnostics_table.setRowCount(0)
+            self.diagnostics_summary_label.setText(message)
+            self.diagnostics_detail.setHtml(self._html_document(f"<div class='meta'>{escape(message)}</div>"))
+
+    def _populate_diagnostics(self) -> None:
+        self.diagnostics_table.blockSignals(True)
+        self.diagnostics_table.setRowCount(0)
+        for row, item in enumerate(self.diagnostic_items):
+            self.diagnostics_table.insertRow(row)
+
+            severity_item = QTableWidgetItem(item.severity.label)
+            severity_item.setTextAlignment(Qt.AlignCenter)
+            severity_item.setData(Qt.UserRole, row)
+            self.diagnostics_table.setItem(row, 0, severity_item)
+
+            category_item = QTableWidgetItem(item.category.label)
+            category_item.setTextAlignment(Qt.AlignCenter)
+            self.diagnostics_table.setItem(row, 1, category_item)
+
+            line_text = str(item.line_number) if item.line_number is not None else ""
+            line_item = QTableWidgetItem(line_text)
+            line_item.setTextAlignment(Qt.AlignCenter)
+            self.diagnostics_table.setItem(row, 2, line_item)
+
+            title_item = QTableWidgetItem(item.title)
+            title_item.setToolTip(item.message)
+            self.diagnostics_table.setItem(row, 3, title_item)
+        self.diagnostics_table.blockSignals(False)
+
+        self.diagnostics_summary_label.setText(self._diagnostic_summary_text())
+        if self.diagnostic_items:
+            self.diagnostics_table.selectRow(0)
+            self._render_diagnostic_detail(self.diagnostic_items[0])
+        else:
+            self.diagnostics_detail.setHtml(
+                self._html_document("<div class='meta'>未发现明显结构、重复内容或规则风险。</div>")
+            )
+
+    def _handle_selected_diagnostic(self) -> None:
+        rows = self.diagnostics_table.selectionModel().selectedRows() if self.diagnostics_table.selectionModel() else []
+        if not rows:
+            return
+        row = rows[0].row()
+        if not (0 <= row < len(self.diagnostic_items)):
+            return
+        item = self.diagnostic_items[row]
+        self._render_diagnostic_detail(item)
+        focus_line = item.line_number or (item.related_lines[0] if item.related_lines else None)
+        if focus_line is not None and self.document_state.lines:
+            self._focus_line_for_edit(focus_line, switch_to_source_preview=False)
+
+    def _render_diagnostic_detail(self, item: DiagnosticItem) -> None:
+        related = ", ".join(str(line) for line in item.related_lines[:20]) or "无"
+        detail = escape(item.detail).replace("\n", "<br/>") if item.detail else ""
+        source_line = ""
+        if item.line_number is not None and 1 <= item.line_number <= len(self.document_state.lines):
+            source_line = escape(self.document_state.lines[item.line_number - 1])
+        body = (
+            f"<div class='meta'>{escape(item.category.label)} / {escape(item.severity.label)}</div>"
+            f"<div class='line'><strong>{escape(item.title)}</strong></div>"
+            f"<div class='line'>{escape(item.message)}</div>"
+            f"<div class='line'><strong>建议：</strong>{escape(item.suggestion or '人工复核后处理。')}</div>"
+            f"<div class='line'><strong>定位：</strong>{escape(str(item.line_number or '无'))}</div>"
+            f"<div class='line'><strong>相关行：</strong>{escape(related)}</div>"
+        )
+        if source_line:
+            body += f"<div class='line'><strong>原文：</strong>{source_line}</div>"
+        if detail:
+            body += f"<div class='line'><strong>详情：</strong><br/>{detail}</div>"
+        self.diagnostics_detail.setHtml(self._html_document(body))
+
+    def _diagnostic_summary_text(self) -> str:
+        total = len(self.diagnostic_items)
+        if total == 0:
+            return "诊断：未发现明显问题"
+        error_count = sum(1 for item in self.diagnostic_items if item.severity == DiagnosticSeverity.ERROR)
+        warning_count = sum(1 for item in self.diagnostic_items if item.severity == DiagnosticSeverity.WARNING)
+        info_count = total - error_count - warning_count
+        chapter_count = sum(1 for item in self.diagnostic_items if item.category == DiagnosticCategory.CHAPTER)
+        duplicate_count = sum(1 for item in self.diagnostic_items if item.category == DiagnosticCategory.DUPLICATE)
+        rule_count = sum(1 for item in self.diagnostic_items if item.category == DiagnosticCategory.RULE)
+        return (
+            f"诊断：共 {total} 项 | 严重 {error_count} | 警告 {warning_count} | 提示 {info_count} "
+            f"| 章节结构 {chapter_count} | 重复内容 {duplicate_count} | 规则体检 {rule_count}"
+        )
+
+    @staticmethod
+    def _diagnostic_sort_key(item: DiagnosticItem) -> tuple[int, int, int]:
+        severity_order = {
+            DiagnosticSeverity.ERROR: 0,
+            DiagnosticSeverity.WARNING: 1,
+            DiagnosticSeverity.INFO: 2,
+        }
+        category_order = {
+            DiagnosticCategory.CHAPTER: 0,
+            DiagnosticCategory.DUPLICATE: 1,
+            DiagnosticCategory.RULE: 2,
+        }
+        return (
+            severity_order[item.severity],
+            category_order[item.category],
+            item.line_number or 10**9,
+        )
+
+    def _handle_selected_result_chapter(self, row: int) -> None:
+        if self.processed_document is None:
+            return
+        item = self.result_chapter_list.item(row)
+        if item is None:
+            return
+
+        preface_content = item.data(Qt.UserRole + 2)
+        if isinstance(preface_content, str):
+            body = (
+                "<div class='meta'>前言（第一章之前的内容）</div>"
+                f"<div class='line'><span>{escape(preface_content).replace(chr(10), '<br/>')}</span></div>"
+            )
+            self.result_chapter_preview.setHtml(self._html_document(body))
+            self._refresh_editor_panel()
+            return
+
+        output_line_index = item.data(Qt.UserRole)
+        chapter = next(
+            (c for c in self.processed_document.chapters if c.output_line_index == output_line_index),
+            None,
+        )
+        if chapter is None:
+            return
+        if chapter.source_line_number is not None:
+            self.source_focus_line = chapter.source_line_number
+            self.result_focus_source_line = chapter.source_line_number
+            self.current_paragraph_line = chapter.source_line_number
+        self._render_result_chapter_preview(chapter)
+        self._refresh_editor_panel()
+
+    def _apply_chapter_list_filter(self) -> None:
+        query = self.chapter_search_input.text().strip().lower()
+        visible_count = 0
+
+        for row in range(self.chapter_list.count()):
+            item = self.chapter_list.item(row)
+            title = str(item.data(Qt.UserRole + 1) or "")
+            matched = not query or query in title.lower()
+            item.setHidden(not matched)
+            if matched:
+                visible_count += 1
+
+        self.chapter_summary_label.setText(
+            f"已识别 {self.chapter_count} 个章节候选，当前显示 {visible_count} 个"
+        )
+        self._ensure_visible_list_selection(self.chapter_list)
+
+    def _apply_result_outline_filter(self) -> None:
+        query = self.result_outline_search_input.text().strip().lower()
+        visible_count = 0
+
+        for row in range(self.result_chapter_list.count()):
+            item = self.result_chapter_list.item(row)
+            title = str(item.data(Qt.UserRole + 1) or "")
+            matched = not query or query in title.lower()
+            item.setHidden(not matched)
+            if matched:
+                visible_count += 1
+
+        self.result_outline_summary_label.setText(f"整理后章节：{visible_count}")
+        selected_row = self._ensure_visible_list_selection(self.result_chapter_list)
+        if visible_count == 0:
+            self.result_chapter_preview.setHtml(
+                self._html_document("<div class='meta'>未找到匹配的整理后章节。</div>")
+            )
+        elif selected_row == -1 and self.processed_document is not None:
+            self._handle_selected_result_chapter(self.result_chapter_list.currentRow())
+
+    def _apply_detection_filter(self) -> None:
+        self.detection_filter_proxy_model.set_query(self.detection_search_input.text())
+        self.detection_filter_proxy_model.set_kind_filter(
+            self.detection_kind_combo.currentData()
+        )
+        self.detection_filter_proxy_model.set_status_filter(
+            self.detection_status_combo.currentData()
+        )
+        self.detection_filter_proxy_model.set_dup_only(
+            self.detection_dup_checkbox.isChecked()
+        )
+        self._update_detection_filter_summary()
+        if self.detection_filter_proxy_model.rowCount() == 0:
+            self.detection_table.clearSelection()
+            return
+
+        self._ensure_detection_selection()
+
+    def _update_detection_filter_summary(self) -> None:
+        visible_count = self.detection_filter_proxy_model.rowCount()
+        total_count = len(self.detections)
+        self.detection_filter_summary_label.setText(f"显示 {visible_count} / {total_count} 条")
+
+    def _ensure_detection_selection(self) -> None:
+        selection_model = self.detection_table.selectionModel()
+        if selection_model is None:
+            return
+
+        selected_rows = selection_model.selectedRows()
+        if selected_rows:
+            proxy_index = selected_rows[0]
+            if proxy_index.isValid():
+                return
+
+        if self.detection_filter_proxy_model.rowCount() > 0:
+            self.detection_table.selectionModel().blockSignals(True)
+            self.detection_table.selectRow(0)
+            self.detection_table.selectionModel().blockSignals(False)
+
+    def _select_detection_source_row(self, source_row: int) -> None:
+        source_index = self.detection_table_model.index(source_row, 0)
+        proxy_index = self.detection_filter_proxy_model.mapFromSource(source_index)
+        if proxy_index.isValid():
+            self.detection_table.selectRow(proxy_index.row())
+
+    def _current_section(self) -> ChapterSection | None:
+        return self.editor_service.section_for_line(self.chapter_sections, self.source_focus_line)
+
+    def _refresh_editor_panel(self) -> None:
+        if not self.document_state.lines:
+            self.editor_current_line_label.setText("当前行：未选中")
+            self.editor_paragraph_input.clear()
+            self.save_paragraph_button.setEnabled(False)
+            self.insert_paragraph_button.setEnabled(False)
+            self.delete_paragraph_button.setEnabled(False)
+            self.edit_section_button.setEnabled(False)
+            self.delete_selected_button.setEnabled(False)
+            self.undo_edit_button.setEnabled((not self._busy) and bool(self.undo_stack))
+            return
+
+        max_line = len(self.document_state.lines)
+        self.current_paragraph_line = max(1, min(self.source_focus_line, max_line))
+        self.editor_current_line_label.setText(f"当前行：第 {self.current_paragraph_line} 行")
+        self.editor_paragraph_input.setPlainText(self.document_state.lines[self.current_paragraph_line - 1])
+
+        self.save_paragraph_button.setEnabled(not self._busy)
+        self.insert_paragraph_button.setEnabled(not self._busy)
+        self.delete_paragraph_button.setEnabled(not self._busy)
+        self.edit_section_button.setEnabled(not self._busy)
+        self.delete_selected_button.setEnabled(not self._busy)
+        self.undo_edit_button.setEnabled((not self._busy) and bool(self.undo_stack))
+
+    def save_current_paragraph(self) -> None:
+        if self.current_paragraph_line is None:
+            QMessageBox.information(self, "没有选中行", "请先在内容预览中点击一行，或在右侧列表中选中一行。")
+            return
+
+        new_text = self.editor_paragraph_input.toPlainText().strip()
+        if not new_text:
+            QMessageBox.information(self, "当前行为空", "当前行内容不能为空；如需删除请使用“删除当前行”。")
+            return
+
+        new_document = self.editor_service.update_line(
+            self.document_state,
+            self.current_paragraph_line,
+            new_text,
+        )
+        self._commit_document_edit(
+            description="修改当前行",
+            new_document=new_document,
+            focus_line=self.current_paragraph_line,
+            edit_kind="update",
+            affected_line=self.current_paragraph_line,
+        )
+
+    def insert_paragraph_below(self) -> None:
+        if not self.document_state.lines:
+            QMessageBox.information(self, "无法新增", "当前没有可编辑的内容。")
+            return
+
+        new_text = self.editor_paragraph_input.toPlainText().strip()
+        if not new_text:
+            QMessageBox.information(self, "内容为空", "请输入要新增的这一行内容。")
+            return
+
+        anchor_line = self.current_paragraph_line
+        if anchor_line is None:
+            anchor_line = max(1, min(self.source_focus_line, len(self.document_state.lines)))
+
+        new_document, focus_line = self.editor_service.insert_line_after(
+            self.document_state,
+            anchor_line,
+            new_text,
+        )
+        self._commit_document_edit(
+            description="在下方新增一行",
+            new_document=new_document,
+            focus_line=focus_line,
+            edit_kind="insert",
+            affected_line=focus_line,
+        )
+
+    def delete_current_paragraph(self) -> None:
+        if self.current_paragraph_line is None:
+            QMessageBox.information(self, "没有选中行", "请先在内容预览中点击一行，或在右侧列表中选中一行。")
+            return
+
+        deleted_line = self.current_paragraph_line
+        new_document, focus_line = self.editor_service.delete_line(
+            self.document_state,
+            deleted_line,
+        )
+        self._commit_document_edit(
+            description="删除当前行",
+            new_document=new_document,
+            focus_line=focus_line,
+            edit_kind="delete",
+            affected_line=deleted_line,
+        )
+
+    def undo_last_edit(self) -> None:
+        if not self.undo_stack:
+            QMessageBox.information(self, "无法撤销", "当前没有可撤销的修改。")
+            return
+
+        operation = self.undo_stack.pop()
+        self.document_state = operation.document
+        self.detections = operation.detections
+        self.processed_document = None
+        self._refresh_after_local_edit(operation.focus_line)
+
+    def edit_current_section(self) -> None:
+        if self._busy:
+            return
+        if not self.document_state.lines:
+            QMessageBox.information(self, "无法编辑", "当前没有可编辑的内容。")
+            return
+
+        anchor = self.current_paragraph_line or self.source_focus_line or 1
+        sections = self.editor_service.build_sections(self.document_state, self.detections)
+        section = self.editor_service.section_for_line(sections, anchor)
+        if section is None:
+            QMessageBox.information(self, "无法编辑", "未找到当前所在的章节区段。")
+            return
+
+        text = "\n".join(self.document_state.lines[section.start_line - 1: section.end_line])
+        dialog = ChapterEditDialog(section.title, text, self)
+        if dialog.exec() != QDialog.Accepted:
+            return
+
+        new_document = self.editor_service.replace_range(
+            self.document_state,
+            section.start_line,
+            section.end_line,
+            dialog.edited_text(),
+        )
+        self._commit_bulk_edit(
+            description="整段编辑",
+            new_document=new_document,
+            focus_line=section.start_line,
+        )
+
+    def delete_selected_lines(self) -> None:
+        if self._busy:
+            return
+        selection_model = self.source_preview_view.selectionModel()
+        if selection_model is None:
+            return
+
+        line_numbers: set[int] = set()
+        for index in selection_model.selectedIndexes():
+            row = self.source_preview_model.row_at(index.row())
+            if row is not None:
+                line_numbers.add(row.line_number)
+
+        if not line_numbers:
+            QMessageBox.information(
+                self,
+                "未选择",
+                "请先在原文预览中选中要删除的行（按住 Ctrl/Shift 可多选）。",
+            )
+            return
+
+        count = len(line_numbers)
+        confirm = QMessageBox.question(
+            self,
+            "确认删除",
+            f"确定删除选中的 {count} 行吗？此操作可撤销。",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if confirm != QMessageBox.Yes:
+            return
+
+        new_document, focus_line = self.editor_service.delete_lines(
+            self.document_state,
+            line_numbers,
+        )
+        self._commit_bulk_edit(
+            description=f"删除 {count} 行",
+            new_document=new_document,
+            focus_line=focus_line,
+        )
+
+    def _commit_bulk_edit(
+        self,
+        *,
+        description: str,
+        new_document: DocumentState,
+        focus_line: int,
+    ) -> None:
+        """Commit a multi-line edit as one undo step, then re-scan.
+
+        Unlike single-line edits (which patch detections incrementally), bulk
+        edits change too many line numbers to track in place, so we snapshot for
+        undo and trigger a full re-scan; _carry_over_statuses re-applies the
+        user's confirm/ignore decisions by (kind, text).
+        """
+        self.undo_stack.append(
+            EditOperation(
+                description=description,
+                document=self.document_state,
+                focus_line=self.source_focus_line,
+                detections=[replace(item) for item in self.detections],
+            )
+        )
+        self.document_state = new_document
+        self.processed_document = None
+        self.editor_status_label.setVisible(True)
+        self.editor_status_label.setText(f"{description}已完成，正在重新扫描…")
+        self._start_scan_task(document=new_document, focus_line=focus_line)
+
+    def _commit_document_edit(
+        self,
+        *,
+        description: str,
+        new_document: DocumentState,
+        focus_line: int,
+        edit_kind: str,
+        affected_line: int,
+    ) -> None:
+        # snapshot the pre-edit document AND the current review decisions so that
+        # undo restores both text and confirm/ignore state without a re-scan.
+        self.undo_stack.append(
+            EditOperation(
+                description=description,
+                document=self.document_state,
+                focus_line=self.source_focus_line,
+                detections=[replace(item) for item in self.detections],
+            )
+        )
+        self.document_state = new_document
+        self._apply_incremental_detection_change(edit_kind, affected_line)
+        self.processed_document = None
+        self.editor_status_label.setText(f"{description}已完成。")
+        self._refresh_after_local_edit(focus_line)
+
+    def _apply_incremental_detection_change(self, edit_kind: str, affected_line: int) -> None:
+        """Maintain self.detections in place for a single-line edit, without a full re-scan.
+
+        Existing detections keep their confirm/ignore status; only the affected line is
+        re-detected and line numbers below an insert/delete are shifted to stay aligned.
+        """
+        if edit_kind == "update":
+            self.detections = [d for d in self.detections if d.line_number != affected_line]
+            self._detect_single_line(affected_line)
+        elif edit_kind == "insert":
+            for d in self.detections:
+                if d.line_number >= affected_line:
+                    d.line_number += 1
+            self._detect_single_line(affected_line)
+        elif edit_kind == "delete":
+            kept: list[DetectionItem] = []
+            for d in self.detections:
+                if d.line_number == affected_line:
+                    continue
+                if d.line_number > affected_line:
+                    d.line_number -= 1
+                kept.append(d)
+            self.detections = kept
+
+        # keep the same ordering a full scan would produce, for stable table display
+        self.detections.sort(key=lambda item: (item.line_number, item.kind.value, item.text.lower()))
+
+    def _detect_single_line(self, line_number: int) -> None:
+        if not (1 <= line_number <= len(self.document_state.lines)):
+            return
+        text = self.document_state.lines[line_number - 1]
+        if self.detect_chapter_checkbox.isChecked():
+            item = ChapterScanService(self.rule_set.chapter_rules).detect_line(line_number, text)
+            if item is not None:
+                self.detections.append(item)
+        if self.detect_ads_checkbox.isChecked():
+            item = NoiseScanService(self.rule_set.noise_rules).detect_line(line_number, text)
+            if item is not None:
+                if self.auto_confirm_noise_checkbox.isChecked():
+                    item.status = DetectionStatus.CONFIRMED
+                self.detections.append(item)
+
+    def _refresh_after_local_edit(self, focus_line: int) -> None:
+        """Synchronously refresh all views after an in-place edit/undo (no background scan)."""
+        self.processed_document = None
+        # clear any stale duplicate-warning suffix before re-annotating, since we reuse
+        # detection objects across edits (a full scan would start from fresh reasons).
+        for item in self.detections:
+            if item.kind == DetectionKind.CHAPTER and "⚠" in item.reason:
+                item.reason = item.reason[: item.reason.index("⚠")].strip()
+        annotate_duplicates(self.detections)
+
+        max_line = max(1, len(self.document_state.lines))
+        focus_line = max(1, min(focus_line, max_line))
+        self.source_focus_line = focus_line
+        self.result_focus_source_line = focus_line
+        self.current_paragraph_line = focus_line
+
+        self._rebuild_detection_caches()
+        self._populate_chapter_list()
+        self.detection_table_model.set_detections(self.detections)
+        self._update_detection_filter_summary()
+        self._render_source_preview()
+        self._refresh_editor_panel()
+        self._clear_result_outline("已修改，整理结果需重新执行整理。")
+        self._refresh_diagnostics()
+        self._refresh_summary_labels()
+        self._ensure_detection_selection()
+
+    def _ensure_visible_list_selection(self, list_widget: QListWidget) -> int:
+        current_item = list_widget.currentItem()
+        if current_item is not None and not current_item.isHidden():
+            return list_widget.currentRow()
+
+        for row in range(list_widget.count()):
+            item = list_widget.item(row)
+            if not item.isHidden():
+                list_widget.setCurrentRow(row)
+                return row
+
+        list_widget.setCurrentRow(-1)
+        return -1
+
+    def _render_result_chapter_preview(self, chapter) -> None:
+        body = (
+            f"<div class='meta'>标题：{escape(chapter.title)}<br/>"
+            f"整理后位置：第 {chapter.output_line_index} 行</div>"
+            f"<div class='line'><span>{escape(chapter.content_text).replace(chr(10), '<br/>')}</span></div>"
+        )
+        self.result_chapter_preview.setHtml(self._html_document(body))
+
+    def _render_source_preview(self, *, preserve_view: bool = False) -> None:
+        preview_range, preserve_scroll, meta_text = self._resolve_source_preview_context(
+            preserve_view=preserve_view,
+        )
+        start_line, end_line = preview_range
+        self.source_preview_range = preview_range
+
+        rows: list[PreviewRow] = []
+        for line_number in range(start_line, end_line + 1):
+            rows.append(
+                PreviewRow(
+                    line_number=line_number,
+                    text=self.document_state.lines[line_number - 1],
+                    style=self._css_class_for_line(self.detections_by_line.get(line_number, [])),
+                    badges=self._preview_badges(self.detections_by_line.get(line_number, [])),
+                    source_line_number=line_number,
+                )
+            )
+
+        self._render_preview_rows(
+            meta_label=self.source_preview_meta_label,
+            view=self.source_preview_view,
+            model=self.source_preview_model,
+            rows=rows,
+            selected_line_number=self.current_paragraph_line,
+            focus_line_number=self.source_focus_line,
+            meta_text=meta_text,
+            preserve_scroll=preserve_scroll,
+        )
+
+
+    def _slice_window(self, *, total_lines: int, focus_line: int, window_size: int) -> tuple[int, int]:
+        if total_lines <= 0:
+            return 1, 0
+
+        window_size = max(1, window_size)
+        focus_line = max(1, min(focus_line, total_lines))
+        half_window = window_size // 2
+        start_line = max(1, focus_line - half_window)
+        end_line = min(total_lines, start_line + window_size - 1)
+        start_line = max(1, end_line - window_size + 1)
+        return start_line, end_line
+
+    def _resolve_preview_range(
+        self,
+        *,
+        current_range: tuple[int, int] | None,
+        total_lines: int,
+        focus_line: int,
+        window_size: int,
+        preserve_view: bool,
+    ) -> tuple[tuple[int, int], bool]:
+        if total_lines <= 0:
+            return (1, 0), False
+
+        if preserve_view and current_range is not None:
+            start_line = max(1, min(current_range[0], total_lines))
+            end_line = max(start_line, min(current_range[1], total_lines))
+            if start_line <= focus_line <= end_line:
+                return (start_line, end_line), True
+
+        return self._slice_window(
+            total_lines=total_lines,
+            focus_line=focus_line,
+            window_size=window_size,
+        ), False
+
+    def _resolve_source_preview_context(
+        self,
+        *,
+        preserve_view: bool,
+    ) -> tuple[tuple[int, int], bool, str]:
+        total_lines = len(self.document_state.lines)
+        section = self._current_section()
+        if section is not None:
+            preview_range = (section.start_line, section.end_line)
+            preserve_scroll = preserve_view and self.source_preview_range == preview_range
+            return (
+                preview_range,
+                preserve_scroll,
+                self._chapter_preview_meta_text(
+                    "原文章节",
+                    section.title,
+                    section.start_line,
+                    section.end_line,
+                    total_lines,
+                ),
+            )
+
+        preview_range, preserve_scroll = self._resolve_preview_range(
+            current_range=self.source_preview_range,
+            total_lines=total_lines,
+            focus_line=self.source_focus_line,
+            window_size=SOURCE_PREVIEW_WINDOW,
+            preserve_view=preserve_view,
+        )
+        start_line, end_line = preview_range
+        return (
+            preview_range,
+            preserve_scroll,
+            self._preview_meta_text(start_line, end_line, total_lines, "原文"),
+        )
+
+    def _render_preview_rows(
+        self,
+        *,
+        meta_label: QLabel,
+        view: PreviewListView,
+        model: PreviewListModel,
+        rows: list[PreviewRow],
+        selected_line_number: int | None,
+        selected_source_line_number: int | None = None,
+        focus_line_number: int | None = None,
+        focus_source_line_number: int | None = None,
+        meta_text: str,
+        preserve_scroll: bool,
+    ) -> None:
+        scrollbar = view.verticalScrollBar()
+        previous_value = scrollbar.value()
+        previous_maximum = scrollbar.maximum()
+
+        meta_label.setText(meta_text)
+        model.set_rows(rows)
+        selected_index = model.index_for_line_number(selected_line_number)
+        if not selected_index.isValid():
+            selected_index = model.index_for_source_line_number(selected_source_line_number)
+        focus_index = model.index_for_line_number(focus_line_number)
+        if not focus_index.isValid():
+            focus_index = model.index_for_source_line_number(focus_source_line_number)
+        self._set_preview_selection(view, selected_index)
+
+        if preserve_scroll:
+            self._restore_preview_scroll(view, previous_value, previous_maximum)
+        elif focus_index.isValid():
+            view.scrollTo(focus_index, PreviewListView.PositionAtCenter)
+        else:
+            scrollbar.setValue(0)
+
+    def _set_preview_selection(self, view: PreviewListView, index: QModelIndex) -> None:
+        selection_model = view.selectionModel()
+        if selection_model is None:
+            return
+
+        if not index.isValid():
+            selection_model.clearSelection()
+            selection_model.clearCurrentIndex()
+            return
+
+        selection_model.setCurrentIndex(
+            index,
+            QItemSelectionModel.ClearAndSelect,
+        )
+
+    def _restore_preview_scroll(
+        self,
+        view: PreviewListView,
+        previous_value: int,
+        previous_maximum: int,
+    ) -> None:
+        def restore() -> None:
+            scrollbar = view.verticalScrollBar()
+            current_maximum = scrollbar.maximum()
+            if previous_maximum > 0 and current_maximum > 0:
+                target_value = round(previous_value / previous_maximum * current_maximum)
+            else:
+                target_value = min(previous_value, current_maximum)
+            scrollbar.setValue(max(0, min(target_value, current_maximum)))
+
+        QTimer.singleShot(0, restore)
+
+    def _preview_meta_text(self, start_line: int, end_line: int, total_lines: int, label: str) -> str:
+        return (
+            f"{label}预览：当前显示第 {start_line} - {end_line} 行，"
+            f"全文共 {total_lines} 行。为保证流畅，只显示局部片段。"
+        )
+
+    def _chapter_preview_meta_text(
+        self,
+        label: str,
+        title: str,
+        start_line: int,
+        end_line: int,
+        total_lines: int,
+    ) -> str:
+        chapter_title = title.strip() or "当前章节"
+        return (
+            f"{label}：{chapter_title}。当前显示第 {start_line} - {end_line} 行，"
+            f"全文共 {total_lines} 行。"
+        )
+
+    def _preview_badges(self, items: list[DetectionItem]) -> list[PreviewBadge]:
+        badges: list[PreviewBadge] = []
+        for item in items:
+            if item.kind == DetectionKind.CHAPTER:
+                badges.append(PreviewBadge("章节", "chapter-badge"))
+            else:
+                badges.append(PreviewBadge(item.status.label, f"status-{item.status.value}"))
+        return badges
+
+    def _css_class_for_line(self, items: list[DetectionItem]) -> str:
+        if not items:
+            return "default"
+        if any(item.kind == DetectionKind.CHAPTER for item in items):
+            return "chapter-line"
+        if any(item.status == DetectionStatus.CONFIRMED for item in items):
+            return "confirmed-line"
+        if any(item.status == DetectionStatus.IGNORED for item in items):
+            return "ignored-line"
+        return "pending-line"
+
+    def _html_document(self, body: str) -> str:
+        return f"""
+        <html>
+            <head><style>{_RESULT_HTML_CSS}</style></head>
+            <body>{body}</body>
+        </html>
+        """
+
+    def _show_placeholder_previews(self, message: str) -> None:
+        self.source_preview_range = None
+        self._render_preview_rows(
+            meta_label=self.source_preview_meta_label,
+            view=self.source_preview_view,
+            model=self.source_preview_model,
+            rows=[],
+            selected_line_number=None,
+            selected_source_line_number=None,
+            focus_line_number=None,
+            focus_source_line_number=None,
+            meta_text=message,
+            preserve_scroll=False,
+        )
+
+    def _refresh_summary_labels(self) -> None:
+        source_label = self.document_state.source_path.name if self.document_state.source_path else "未打开"
+        self.file_label.setText(f"当前文件：{source_label}")
+        self.encoding_label.setText(f"编码：{self.document_state.encoding}")
+
+        source_word_count = sum(len(line.strip()) for line in self.document_state.lines)
+        summary = f"章节 {self.chapter_count} | 冗余 {self.noise_count} | 待处理 {self.pending_count} | 原文字数 {source_word_count:,}"
+        if self.processed_document is not None:
+            result_word_count = sum(len(line.strip()) for line in self.processed_document.lines)
+            summary += f" | 整理后字数 {result_word_count:,}"
+        self.summary_label.setText(summary)

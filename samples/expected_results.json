@@ -1,0 +1,171 @@
+{
+  "files": {
+    "01_章节识别_基础.txt": {
+      "scan": {
+        "encoding": "UTF-8",
+        "chapters": 8,
+        "noise": 0,
+        "duplicate_warnings": 0
+      }
+    },
+    "02_章节识别_误判保护.txt": {
+      "scan": {
+        "encoding": "UTF-8",
+        "chapters": 1,
+        "noise": 0,
+        "duplicate_warnings": 0
+      }
+    },
+    "03_重复章节标题.txt": {
+      "scan": {
+        "encoding": "UTF-8",
+        "chapters": 5,
+        "noise": 0,
+        "duplicate_warnings": 5
+      }
+    },
+    "04_噪声识别_广告网址.txt": {
+      "scan": {
+        "encoding": "UTF-8",
+        "chapters": 0,
+        "noise": 6,
+        "duplicate_warnings": 0
+      }
+    },
+    "05_噪声误判保护.txt": {
+      "scan": {
+        "encoding": "UTF-8",
+        "chapters": 0,
+        "noise": 4,
+        "duplicate_warnings": 0
+      }
+    },
+    "06_文本清洗_规范化.txt": {
+      "scan": {
+        "encoding": "UTF-8",
+        "chapters": 0,
+        "noise": 0,
+        "duplicate_warnings": 0
+      },
+      "layout_checks": [
+        {
+          "name": "default-clean",
+          "options": {},
+          "contains": [
+            "ABC123",
+            "风从废墟尽头吹来",
+            "Tom & Jerry",
+            "看不见的字",
+            "http://example.com/path"
+          ],
+          "not_contains": [
+            "ＡＢＣ１２３",
+            "风 从 废 墟 尽 头 吹 来",
+            "Tom&nbsp;&amp;&nbsp;Jerry",
+            "看​不见的字",
+            "ｈｔｔｐ：／／example.com/path"
+          ]
+        }
+      ]
+    },
+    "07_替换规则_标点修正.txt": {
+      "scan": {
+        "encoding": "UTF-8",
+        "chapters": 0,
+        "noise": 0,
+        "duplicate_warnings": 0
+      },
+      "layout_checks": [
+        {
+          "name": "default-replace",
+          "options": {},
+          "contains": [
+            "他说——你真的来了……",
+            "风声——忽然停住了……",
+            "她愣了很久……"
+          ],
+          "not_contains": [
+            "--",
+            "---",
+            "......",
+            "………"
+          ]
+        }
+      ]
+    },
+    "08_长段切分_章节标准化.txt": {
+      "scan": {
+        "encoding": "UTF-8",
+        "chapters": 3,
+        "noise": 0,
+        "duplicate_warnings": 0
+      },
+      "layout_checks": [
+        {
+          "name": "split-normalize-renumber",
+          "options": {
+            "split_long_lines": true,
+            "split_threshold": 45,
+            "normalize_chapter_title": true,
+            "force_normalize": true,
+            "renumber_chapters": true
+          },
+          "chapter_titles": [
+            "第1章 起风了",
+            "第2章 旧港",
+            "第3章 回声"
+          ],
+          "contains": [
+            "第2章 旧港",
+            "第3章 回声",
+            "欸?我?怎么会是我?",
+            "她往后退了半步,可那枚戒指还是在众人注视下落进了她的掌心。"
+          ],
+          "not_contains": [
+            "12. 旧港",
+            "第5章 回声"
+          ],
+          "line_count_min": 12
+        }
+      ]
+    },
+    "09_简繁转换.txt": {
+      "scan": {
+        "encoding": "UTF-8",
+        "chapters": 0,
+        "noise": 0,
+        "duplicate_warnings": 0
+      },
+      "layout_checks": [
+        {
+          "name": "convert-s2t",
+          "options": {
+            "convert_chinese": "s2t"
+          },
+          "contains": [
+            "簡體:風從廢墟盡頭吹來,鐘聲落在長街上。",
+            "混合:後來他說,這不是夢,只是你還沒醒。"
+          ]
+        },
+        {
+          "name": "convert-t2s",
+          "options": {
+            "convert_chinese": "t2s"
+          },
+          "contains": [
+            "简体:风从废墟尽头吹来,钟声落在长街上。",
+            "混合:后来他说,这不是梦,只是你还没醒。"
+          ]
+        }
+      ]
+    },
+    "10_编码_GBK.txt": {
+      "scan": {
+        "encoding": "GB18030",
+        "chapters": 1,
+        "noise": 0,
+        "duplicate_warnings": 0
+      }
+    }
+  }
+}

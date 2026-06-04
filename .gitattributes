@@ -1,0 +1,5 @@
+* text=auto
+
+# Keep Windows launch helpers with CRLF line endings.
+*.bat text eol=crlf
+*.vbs text eol=crlf
