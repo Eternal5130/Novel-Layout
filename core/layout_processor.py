@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import re
+from typing import Callable
 
 import opencc
 
+from core.cancellation import OperationCancelled
 from core.chapter_normalizer import force_prefix_numbering, normalize_chapter
 from core.text_normalizer import apply_replace_rules, normalize_line
 from models.document_state import DocumentState
@@ -155,6 +157,8 @@ class LayoutProcessor:
         detections: list[DetectionItem],
         options: LayoutOptions,
         replace_rules: list | None = None,
+        progress_cb: Callable[[int, int], None] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
     ) -> ProcessedDocument:
         chapter_line_numbers = {
             item.line_number
@@ -172,6 +176,8 @@ class LayoutProcessor:
 
         chapter_seq = 0
 
+        total_lines = len(document.lines)
+
         need_normalize = (
             options.decode_html_entities
             or options.strip_invisible_chars
@@ -180,6 +186,11 @@ class LayoutProcessor:
         )
 
         for line_number, raw_line in enumerate(document.lines, start=1):
+            if line_number % 1000 == 0:
+                if should_cancel is not None and should_cancel():
+                    raise OperationCancelled
+                if progress_cb is not None:
+                    progress_cb(line_number, total_lines)
             if line_number in removed_line_numbers:
                 continue
 

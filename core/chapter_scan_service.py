@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Callable
 import re
 
+from core.cancellation import OperationCancelled
 from models.review_item import DetectionItem, DetectionKind
 from models.document_state import DocumentState
 from models.rule_set import ScanRule
@@ -50,11 +52,19 @@ class ChapterScanService:
         self,
         document: DocumentState,
         hints: list[DetectionItem] | None = None,
+        progress_cb: Callable[[int, int], None] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
     ) -> list[DetectionItem]:
         if hints is not None:
             return hints
         results: list[DetectionItem] = []
+        total = len(document.lines)
         for line_number, line in enumerate(document.lines, start=1):
+            if line_number % 1000 == 0:
+                if should_cancel is not None and should_cancel():
+                    raise OperationCancelled
+                if progress_cb is not None:
+                    progress_cb(line_number, total)
             item = self.detect_line(line_number, line)
             if item is not None:
                 results.append(item)

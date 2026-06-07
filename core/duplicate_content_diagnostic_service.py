@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+from typing import Callable
 import hashlib
 import re
 
+from core.cancellation import OperationCancelled
 from core.editor_service import ChapterSection
 from models.diagnostic_item import DiagnosticCategory, DiagnosticItem, DiagnosticSeverity
 from models.document_state import DocumentState
@@ -35,8 +37,10 @@ class DuplicateContentDiagnosticService:
         document: DocumentState,
         detections: list[DetectionItem],
         sections: list[ChapterSection],
+        should_cancel: Callable[[], bool] | None = None,
+        record_cache: dict[str, tuple[str, str, int] | None] | None = None,
     ) -> list[DiagnosticItem]:
-        records = self._paragraph_records(document, detections, sections)
+        records = self._paragraph_records(document, detections, sections, should_cancel, record_cache)
         items: list[DiagnosticItem] = []
         items.extend(self._duplicate_chapters(sections, records))
         items.extend(self._exact_duplicate_paragraphs(records))
@@ -48,6 +52,8 @@ class DuplicateContentDiagnosticService:
         document: DocumentState,
         detections: list[DetectionItem],
         sections: list[ChapterSection],
+        should_cancel: Callable[[], bool] | None = None,
+        record_cache: dict[str, tuple[str, str, int] | None] | None = None,
     ) -> list[_ParagraphRecord]:
         excluded_lines = {
             item.line_number
@@ -65,12 +71,37 @@ class DuplicateContentDiagnosticService:
 
         records: list[_ParagraphRecord] = []
         for line_number, line in enumerate(document.lines, start=1):
+            if should_cancel is not None and line_number % 2000 == 0 and should_cancel():
+                raise OperationCancelled
             if line_number in excluded_lines:
                 continue
             text = line.strip()
-            normalized = self._normalize(text)
-            if len(normalized) < self.MIN_PARAGRAPH_CHARS:
-                continue
+            # The whole record payload (normalize regex + digest + simhash, the
+            # last hashing every 4-gram) is a pure function of the stripped line,
+            # so cache it by raw line text. A re-run after an edit then does only a
+            # strip + dict hit for every unchanged line; just the edited
+            # paragraph(s) are recomputed. ``None`` caches the "too short to score"
+            # verdict so those lines also skip the regex on re-runs.
+            if record_cache is not None:
+                if text in record_cache:
+                    cached = record_cache[text]
+                    if cached is None:
+                        continue
+                    normalized, digest, simhash = cached
+                else:
+                    normalized = self._normalize(text)
+                    if len(normalized) < self.MIN_PARAGRAPH_CHARS:
+                        record_cache[text] = None
+                        continue
+                    cached = (normalized, self._digest(normalized), self._simhash(normalized))
+                    record_cache[text] = cached
+                    normalized, digest, simhash = cached
+            else:
+                normalized = self._normalize(text)
+                if len(normalized) < self.MIN_PARAGRAPH_CHARS:
+                    continue
+                digest = self._digest(normalized)
+                simhash = self._simhash(normalized)
             section = section_by_line.get(line_number)
             records.append(
                 _ParagraphRecord(
@@ -79,8 +110,8 @@ class DuplicateContentDiagnosticService:
                     section_line=section.title_line_number if section is not None else None,
                     text=text,
                     normalized=normalized,
-                    digest=self._digest(normalized),
-                    simhash=self._simhash(normalized),
+                    digest=digest,
+                    simhash=simhash,
                 )
             )
         return records

@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import difflib
+import threading
 from collections import defaultdict, deque
 from dataclasses import replace
 from html import escape
 from pathlib import Path
 
 from PySide6.QtCore import (
+    QByteArray,
     QEvent,
     QItemSelectionModel,
     QModelIndex,
@@ -35,6 +38,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPlainTextEdit,
+    QProgressBar,
     QProgressDialog,
     QPushButton,
     QSplitter,
@@ -58,6 +62,7 @@ from core.epub_reader import EpubReader
 from core.layout_processor import LayoutProcessor
 from core.noise_scan_service import NoiseScanService
 from core.ai_regex_service import AiRegexService
+from core.cancellation import OperationCancelled
 from core.rule_diagnostic_service import RuleDiagnosticService
 from core.rule_store import RuleStore
 from core.settings_store import SettingsStore
@@ -89,6 +94,10 @@ from ui.rule_manager_dialog import RuleManagerDialog
 
 SOURCE_PREVIEW_WINDOW = 220
 EDITOR_CONTEXT_WINDOW = 21
+# Hard cap on how many source lines the preview renders at once. A chapter section
+# is normally shown in full, but an unchaptered / huge section would otherwise build
+# tens of thousands of preview rows and freeze the UI, so we window oversized sections.
+_MAX_PREVIEW_LINES = 2000
 
 _META_LABEL_STYLE = f"""
     QLabel {{
@@ -308,12 +317,40 @@ def _build_result_html_css(scale: float = 1.0) -> str:
         background: {tokens.BADGE_IGNORED_BG};
         color: {tokens.BADGE_IGNORED_FG};
     }}
+    .diff-row {{
+        padding: 4px 10px;
+        margin: 0 0 3px 0;
+        border-radius: 4px;
+        white-space: pre-wrap;
+    }}
+    .diff-add {{
+        background: #e7f7ec;
+        border-left: 4px solid #2ea043;
+    }}
+    .diff-del {{
+        background: #fdecec;
+        border-left: 4px solid #d1242f;
+        color: #82071e;
+    }}
+    .diff-ctx {{
+        background: {tokens.BG_WHITE};
+        border-left: 4px solid {tokens.BORDER_LIGHT};
+        color: {tokens.TEXT_SECONDARY};
+    }}
+    .diff-prefix {{
+        display: inline-block;
+        width: 14px;
+        font-weight: 700;
+        color: {tokens.TEXT_MUTED};
+        user-select: none;
+    }}
 """
 
 
 class ScanTaskSignals(QObject):
     finished = Signal(object, object)
     error = Signal(str)
+    progress = Signal(int, int)
 
 
 class ScanTask(QRunnable):
@@ -327,6 +364,7 @@ class ScanTask(QRunnable):
         chapter_hints: list[DetectionItem] | None = None,
         chapter_rules: list[ScanRule] | None = None,
         noise_rules: list[ScanRule] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         super().__init__()
         self.source_path = source_path
@@ -336,10 +374,13 @@ class ScanTask(QRunnable):
         self.chapter_hints = chapter_hints
         self.chapter_rules = chapter_rules
         self.noise_rules = noise_rules
+        self.cancel_event = cancel_event
         self.signals = ScanTaskSignals()
 
     @Slot()
     def run(self) -> None:
+        should_cancel = lambda: self.cancel_event is not None and self.cancel_event.is_set()
+        progress_cb = self.signals.progress.emit
         try:
             document = self.document
             if self.source_path is not None:
@@ -349,12 +390,27 @@ class ScanTask(QRunnable):
 
             detections: list[DetectionItem] = []
             if self.detect_chapter:
-                detections.extend(ChapterScanService(self.chapter_rules).detect(document, hints=self.chapter_hints))
+                detections.extend(
+                    ChapterScanService(self.chapter_rules).detect(
+                        document,
+                        hints=self.chapter_hints,
+                        progress_cb=progress_cb,
+                        should_cancel=should_cancel,
+                    )
+                )
             if self.detect_noise:
-                detections.extend(NoiseScanService(self.noise_rules).detect(document))
+                detections.extend(
+                    NoiseScanService(self.noise_rules).detect(
+                        document,
+                        progress_cb=progress_cb,
+                        should_cancel=should_cancel,
+                    )
+                )
 
             detections.sort(key=lambda item: (item.line_number, item.kind.value, item.text.lower()))
             self.signals.finished.emit(document, detections)
+        except OperationCancelled:
+            return  # user cancelled; abandon silently
         except Exception as exc:  # pragma: no cover - worker path
             self.signals.error.emit(str(exc))
 
@@ -362,6 +418,7 @@ class ScanTask(QRunnable):
 class LayoutTaskSignals(QObject):
     finished = Signal(object)
     error = Signal(str)
+    progress = Signal(int, int)
 
 
 class LayoutTask(QRunnable):
@@ -372,24 +429,31 @@ class LayoutTask(QRunnable):
         detections: list[DetectionItem],
         options: LayoutOptions,
         replace_rules: list | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         super().__init__()
         self.document = document
         self.detections = list(detections)
         self.options = options
         self.replace_rules = replace_rules
+        self.cancel_event = cancel_event
         self.signals = LayoutTaskSignals()
 
     @Slot()
     def run(self) -> None:
+        should_cancel = lambda: self.cancel_event is not None and self.cancel_event.is_set()
         try:
             processed_document = LayoutProcessor().apply(
                 document=self.document,
                 detections=self.detections,
                 options=self.options,
                 replace_rules=self.replace_rules,
+                progress_cb=self.signals.progress.emit,
+                should_cancel=should_cancel,
             )
             self.signals.finished.emit(processed_document)
+        except OperationCancelled:
+            return  # user cancelled; abandon silently
         except Exception as exc:  # pragma: no cover - worker path
             self.signals.error.emit(str(exc))
 
@@ -430,6 +494,79 @@ class AiRegexTask(QRunnable):
                 replacement_samples=self.replacement_samples,
             )
             self.signals.finished.emit(rules)
+        except Exception as exc:  # pragma: no cover - worker path
+            self.signals.error.emit(str(exc))
+
+
+class DiagnosticTaskSignals(QObject):
+    finished = Signal(object)
+    error = Signal(str)
+    cancelled = Signal()
+
+
+class DiagnosticTask(QRunnable):
+    """Compute the three diagnostic groups off the UI thread.
+
+    The diagnostics (esp. duplicate-content simhash) are O(n) heavy on large
+    documents; running them on the main thread froze the UI. Detections are
+    passed as a snapshot so concurrent status edits on the main thread don't
+    race with the analysis.
+    """
+
+    def __init__(
+        self,
+        *,
+        document: DocumentState,
+        detections: list[DetectionItem],
+        sections: list,
+        rule_set,
+        cancel_event: threading.Event | None = None,
+        record_cache: dict[str, tuple[str, str, int] | None] | None = None,
+    ) -> None:
+        super().__init__()
+        self.document = document
+        self.detections = detections
+        self.sections = sections
+        self.rule_set = rule_set
+        self.cancel_event = cancel_event
+        self.record_cache = record_cache
+        self.signals = DiagnosticTaskSignals()
+
+    @Slot()
+    def run(self) -> None:
+        should_cancel = lambda: self.cancel_event is not None and self.cancel_event.is_set()
+        try:
+            items: list[DiagnosticItem] = []
+            items.extend(
+                RuleDiagnosticService().diagnose(
+                    document=self.document,
+                    detections=self.detections,
+                    rule_set=self.rule_set,
+                )
+            )
+            if should_cancel():
+                return
+            items.extend(
+                ChapterStructureDiagnosticService().diagnose(
+                    document=self.document,
+                    detections=self.detections,
+                    sections=self.sections,
+                )
+            )
+            if should_cancel():
+                return
+            items.extend(
+                DuplicateContentDiagnosticService().diagnose(
+                    document=self.document,
+                    detections=self.detections,
+                    sections=self.sections,
+                    should_cancel=should_cancel,
+                    record_cache=self.record_cache,
+                )
+            )
+            self.signals.finished.emit(items)
+        except OperationCancelled:
+            self.signals.cancelled.emit()  # superseded; let the window drop its ref
         except Exception as exc:  # pragma: no cover - worker path
             self.signals.error.emit(str(exc))
 
@@ -498,12 +635,37 @@ class AppWindow(QMainWindow):
         # or starting a new task bumps it; a task's queued result is honoured only
         # while the token still matches, so abandoned results are silently dropped.
         self._task_generation = 0
+        # Cooperative-cancel flag for the in-flight scan / layout worker. Set by
+        # _request_cancel so the worker loop stops doing CPU work, not just drops
+        # its result.
+        self._current_cancel_event: threading.Event | None = None
+        # Diagnostics run on a background task; this token drops superseded results
+        # and the paired cancel event stops an outdated analysis promptly.
+        self._diag_generation = 0
+        self._diag_cancel_event: threading.Event | None = None
+        # Keep Python refs to in-flight diagnostic tasks until they signal completion,
+        # otherwise the QRunnable is GC'd before the pool thread starts it.
+        self._diag_tasks: list[QRunnable] = []
+        # Duplicate-content diagnostics are computed lazily (only when the 诊断 tab
+        # is viewed) and never on the import/edit hot paths. ``_diagnostics_stale``
+        # marks that the document changed since the last analysis; the per-paragraph
+        # cache lets a re-run after an edit reuse digests/simhashes for every
+        # unchanged line, so only the edited paragraph is re-hashed.
+        self._diagnostics_stale = True
+        self._dup_record_cache: dict[str, tuple[str, str, int] | None] = {}
+        self._diag_debounce_timer = QTimer(self)
+        self._diag_debounce_timer.setSingleShot(True)
+        self._diag_debounce_timer.setInterval(400)
+        self._diag_debounce_timer.timeout.connect(self._run_diagnostics_if_visible)
 
         self._build_ui()
         self._capture_preview_base_font()
         self._install_preview_zoom_filters()
         self._init_empty_document()
         self._apply_preview_font()
+        self._apply_options(self.view_store.get_options() or {})
+        self._restore_window_state()
+        self._sync_enabled_states()
 
     def _build_ui(self) -> None:
         self._build_toolbar()
@@ -525,12 +687,12 @@ class AppWindow(QMainWindow):
         summary_layout.addWidget(self.summary_label)
         layout.addLayout(summary_layout)
 
-        splitter = QSplitter(Qt.Horizontal, self)
-        splitter.addWidget(self._build_chapter_panel())
-        splitter.addWidget(self._build_preview_panel())
-        splitter.addWidget(self._build_actions_panel())
-        splitter.setSizes([280, 760, 380])
-        layout.addWidget(splitter, 1)
+        self.main_splitter = QSplitter(Qt.Horizontal, self)
+        self.main_splitter.addWidget(self._build_chapter_panel())
+        self.main_splitter.addWidget(self._build_preview_panel())
+        self.main_splitter.addWidget(self._build_actions_panel())
+        self.main_splitter.setSizes([280, 760, 380])
+        layout.addWidget(self.main_splitter, 1)
 
         self.setCentralWidget(root)
         self.setAcceptDrops(True)
@@ -659,6 +821,11 @@ class AppWindow(QMainWindow):
     def _build_status_bar(self) -> None:
         status_bar = QStatusBar(self)
         status_bar.showMessage("请先打开 TXT 文件，确认识别结果后再执行整理。")
+        self.progress_bar = QProgressBar(self)
+        self.progress_bar.setVisible(False)
+        self.progress_bar.setFixedWidth(180)
+        self.progress_bar.setTextVisible(True)
+        status_bar.addPermanentWidget(self.progress_bar)
         self.cancel_button = QPushButton("取消", self)
         self.cancel_button.setToolTip("放弃当前正在进行的扫描 / 整理操作")
         self.cancel_button.clicked.connect(self._request_cancel)
@@ -721,6 +888,12 @@ class AppWindow(QMainWindow):
         self.result_outline_search_input.textChanged.connect(self._apply_result_outline_filter)
         result_outline_left_layout.addWidget(self.result_outline_search_input)
 
+        self.diff_checkbox = QCheckBox("显示与原文对照", self.result_outline_tab)
+        self.diff_checkbox.setToolTip("选中章节后，红色为原文中被删除/修改的行，绿色为整理后的行")
+        self.diff_checkbox.setChecked(self.view_store.get_diff_view())
+        self.diff_checkbox.toggled.connect(self._on_diff_toggled)
+        result_outline_left_layout.addWidget(self.diff_checkbox)
+
         self.result_chapter_list = QListWidget(self.result_outline_tab)
         self.result_chapter_list.currentRowChanged.connect(self._handle_selected_result_chapter)
         self.result_chapter_list.setFixedWidth(220)
@@ -743,6 +916,7 @@ class AppWindow(QMainWindow):
         self.preview_tabs.addTab(self.source_preview_tab, "原文")
         self.preview_tabs.addTab(self.result_outline_tab, "整理结果")
         self.preview_tabs.addTab(self.diagnostics_tab, "诊断")
+        self.preview_tabs.currentChanged.connect(self._on_preview_tab_changed)
         layout.addWidget(self.preview_tabs, 1)
 
         return group
@@ -909,14 +1083,20 @@ class AppWindow(QMainWindow):
         self.normalize_chapter_title_checkbox = QCheckBox("统一章节格式")
         self.normalize_chapter_title_checkbox.setChecked(False)
         self.normalize_chapter_title_checkbox.setToolTip("将章节标题统一为标准格式")
+        self.normalize_chapter_title_checkbox.setWhatsThis(
+            "把中文数字章节号转换为阿拉伯数字，例如 “第一章” → “第1章”。仅做温和归一化，不改写标题文字。"
+        )
         options_layout.addWidget(self.normalize_chapter_title_checkbox, 1, 0)
 
         self.force_normalize_checkbox = QCheckBox("强制标准化")
         self.force_normalize_checkbox.setChecked(False)
         self.force_normalize_checkbox.setEnabled(False)
         self.force_normalize_checkbox.setToolTip("强制将章节标题改写为标准格式（需先开启统一章节格式）")
+        self.force_normalize_checkbox.setWhatsThis(
+            "在“统一章节格式”基础上，进一步把多种标题样式强行改写为统一的“第N章 标题”形式。"
+        )
         options_layout.addWidget(self.force_normalize_checkbox, 1, 1)
-        self.normalize_chapter_title_checkbox.toggled.connect(self.force_normalize_checkbox.setEnabled)
+        self.normalize_chapter_title_checkbox.toggled.connect(self._sync_enabled_states)
         self.normalize_chapter_title_checkbox.toggled.connect(
             lambda checked: self.force_normalize_checkbox.setChecked(False) if not checked else None
         )
@@ -933,7 +1113,7 @@ class AppWindow(QMainWindow):
             "在章节标题前强行追加 “第X章 ”，保留原标题内容（需先开启重新编号）"
         )
         options_layout.addWidget(self.force_prefix_numbering_checkbox, 2, 1)
-        self.renumber_chapters_checkbox.toggled.connect(self.force_prefix_numbering_checkbox.setEnabled)
+        self.renumber_chapters_checkbox.toggled.connect(self._sync_enabled_states)
         self.renumber_chapters_checkbox.toggled.connect(
             lambda checked: self.force_prefix_numbering_checkbox.setChecked(False) if not checked else None
         )
@@ -951,6 +1131,7 @@ class AppWindow(QMainWindow):
         convert_label = QLabel("简繁转换：")
         options_layout.addWidget(convert_label, 4, 0)
         self.convert_chinese_combo = QComboBox()
+        self.convert_chinese_combo.setToolTip("整理时对全文做简繁转换（基于 OpenCC）")
         self.convert_chinese_combo.addItem("不转换", "")
         self.convert_chinese_combo.addItem("简体 → 繁体", "s2t")
         self.convert_chinese_combo.addItem("繁体 → 简体", "t2s")
@@ -976,6 +1157,7 @@ class AppWindow(QMainWindow):
         filter_row.setSpacing(8)
 
         self.detection_kind_combo = QComboBox(self)
+        self.detection_kind_combo.setToolTip("按识别类型筛选下方结果")
         self.detection_kind_combo.addItem("全部类型", None)
         self.detection_kind_combo.addItem("章节", "chapter")
         self.detection_kind_combo.addItem("冗余", "noise")
@@ -984,6 +1166,7 @@ class AppWindow(QMainWindow):
         filter_row.addWidget(self.detection_kind_combo, 1)
 
         self.detection_status_combo = QComboBox(self)
+        self.detection_status_combo.setToolTip("按处理状态筛选下方结果")
         self.detection_status_combo.addItem("全部状态", None)
         self.detection_status_combo.addItem("待处理", "pending")
         self.detection_status_combo.addItem("已确认", "confirmed")
@@ -995,6 +1178,7 @@ class AppWindow(QMainWindow):
         self.detection_dup_checkbox = QCheckBox(
             "仅重复标题", self
         )
+        self.detection_dup_checkbox.setToolTip("只显示标题重复的章节识别结果，便于排查重复章节")
         self.detection_dup_checkbox.toggled.connect(self._apply_detection_filter)
         filter_row.addWidget(self.detection_dup_checkbox)
 
@@ -1074,11 +1258,6 @@ class AppWindow(QMainWindow):
         editor_layout.setContentsMargins(8, 12, 8, 8)
         editor_layout.setSpacing(6)
 
-        self.editor_status_label = QLabel("点击内容预览中的任意一行后，可在这里编辑、删除或在下方新增一行。")
-        self.editor_status_label.setWordWrap(True)
-        self.editor_status_label.setVisible(False)
-        editor_layout.addWidget(self.editor_status_label)
-
         current_line_row = QHBoxLayout()
         self.editor_current_line_label = QLabel("当前行：未选中")
         current_line_row.addWidget(self.editor_current_line_label)
@@ -1105,14 +1284,6 @@ class AppWindow(QMainWindow):
         self.save_paragraph_button = QPushButton("保存当前行")
         self.save_paragraph_button.clicked.connect(self.save_current_paragraph)
         paragraph_button_row.addWidget(self.save_paragraph_button)
-
-        self.insert_paragraph_button = QPushButton("在下方新增一行")
-        self.insert_paragraph_button.clicked.connect(self.insert_paragraph_below)
-        paragraph_button_row.addWidget(self.insert_paragraph_button)
-
-        self.delete_paragraph_button = QPushButton("删除当前行")
-        self.delete_paragraph_button.clicked.connect(self.delete_current_paragraph)
-        paragraph_button_row.addWidget(self.delete_paragraph_button)
         editor_layout.addLayout(paragraph_button_row)
 
         bulk_button_row = QHBoxLayout()
@@ -1153,6 +1324,85 @@ class AppWindow(QMainWindow):
         self._show_placeholder_previews("请打开文件以开始")
         self._clear_diagnostics("诊断：请先打开文件并扫描。")
         self._update_undo_redo_controls()
+        self._sync_enabled_states()
+
+    # ------------------------------------------------------------------
+    # Window state & option persistence
+    # ------------------------------------------------------------------
+    def _restore_window_state(self) -> None:
+        geo = self.view_store.get_window_geometry()
+        if geo:
+            try:
+                self.restoreGeometry(QByteArray.fromBase64(geo.encode("ascii")))
+            except Exception:
+                pass
+        sizes = self.view_store.get_main_splitter_sizes()
+        if sizes and len(sizes) == self.main_splitter.count():
+            self.main_splitter.setSizes(sizes)
+
+    def _persist_ui_state(self) -> None:
+        try:
+            geometry_b64 = bytes(self.saveGeometry().toBase64()).decode("ascii")
+            self.view_store.set_window_geometry(geometry_b64)
+            self.view_store.set_main_splitter_sizes(self.main_splitter.sizes())
+            self.view_store.set_options(self._collect_options())
+            self.view_store.set_diff_view(self.diff_checkbox.isChecked())
+            self.view_store.save_preview_scale(self.preview_scale)
+        except Exception:
+            pass
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt override
+        self._persist_ui_state()
+        super().closeEvent(event)
+
+    def _option_checkbox_map(self) -> dict:
+        return {
+            "strip_invisible": self.strip_invisible_checkbox,
+            "decode_html": self.decode_html_checkbox,
+            "remove_cjk_spaces": self.remove_cjk_spaces_checkbox,
+            "cleanup_blank_lines": self.cleanup_blank_lines_checkbox,
+            "normalize_indent": self.normalize_indent_checkbox,
+            "detect_chapter": self.detect_chapter_checkbox,
+            "detect_ads": self.detect_ads_checkbox,
+            "normalize_chapter_title": self.normalize_chapter_title_checkbox,
+            "force_normalize": self.force_normalize_checkbox,
+            "renumber_chapters": self.renumber_chapters_checkbox,
+            "force_prefix_numbering": self.force_prefix_numbering_checkbox,
+            "split_long_lines": self.split_long_lines_checkbox,
+            "auto_confirm_noise": self.auto_confirm_noise_checkbox,
+        }
+
+    def _collect_options(self) -> dict:
+        data = {key: cb.isChecked() for key, cb in self._option_checkbox_map().items()}
+        data["convert_chinese"] = self.convert_chinese_combo.currentData() or ""
+        return data
+
+    def _apply_options(self, options: dict) -> None:
+        if not options:
+            return
+        cbmap = self._option_checkbox_map()
+        # Restore parents before dependents so the toggled-driven enable state recovers
+        # and a dependent is never re-checked while its parent is off.
+        order = [
+            "strip_invisible", "decode_html", "remove_cjk_spaces",
+            "cleanup_blank_lines", "normalize_indent",
+            "detect_chapter", "detect_ads", "split_long_lines", "auto_confirm_noise",
+            "normalize_chapter_title", "renumber_chapters",
+            "force_normalize", "force_prefix_numbering",
+        ]
+        for key in order:
+            if key not in options:
+                continue
+            value = bool(options[key])
+            if key == "force_normalize" and not self.normalize_chapter_title_checkbox.isChecked():
+                value = False
+            if key == "force_prefix_numbering" and not self.renumber_chapters_checkbox.isChecked():
+                value = False
+            cbmap[key].setChecked(value)
+        convert = options.get("convert_chinese", "")
+        idx = self.convert_chinese_combo.findData(convert)
+        if idx >= 0:
+            self.convert_chinese_combo.setCurrentIndex(idx)
 
     def open_txt_file(self) -> None:
         if self._busy:
@@ -1161,7 +1411,7 @@ class AppWindow(QMainWindow):
         file_path, _ = QFileDialog.getOpenFileName(
             self,
             "打开文件",
-            "",
+            self.view_store.get_last_open_dir(),
             "支持的格式 (*.txt *.epub);;文本文件 (*.txt);;EPUB 文件 (*.epub);;所有文件 (*.*)",
         )
         if not file_path:
@@ -1173,9 +1423,13 @@ class AppWindow(QMainWindow):
         if self._busy:
             return
 
+        self.view_store.set_last_open_dir(str(p.parent))
         self.undo_stack.clear()
         self.redo_stack.clear()
         self._update_undo_redo_controls()
+        # New document: drop the previous book's cached paragraph digests/simhashes
+        # so the diagnostic cache stays bounded to the file in view.
+        self._dup_record_cache.clear()
         self.source_focus_line = 1
         self.result_focus_source_line = 1
 
@@ -1207,7 +1461,7 @@ class AppWindow(QMainWindow):
         if self._busy:
             return
         if not self.document_state.lines:
-            QMessageBox.information(self, "没有文档", "请先打开 TXT 文件。")
+            self.statusBar().showMessage("请先打开 TXT 文件。")
             return
         self._start_scan_task(document=self.document_state, focus_line=self.source_focus_line)
 
@@ -1215,7 +1469,7 @@ class AppWindow(QMainWindow):
         if self._busy:
             return
         if not self.document_state.lines:
-            QMessageBox.information(self, "没有文档", "请先打开 TXT 文件，再执行整理。")
+            self.statusBar().showMessage("请先打开 TXT 文件，再执行整理。")
             return
 
         options = LayoutOptions(
@@ -1246,17 +1500,19 @@ class AppWindow(QMainWindow):
         if self._busy:
             return
         if self.processed_document is None:
-            QMessageBox.information(self, "尚未整理", "请先执行整理，再导出 TXT。")
+            self.statusBar().showMessage("请先执行整理，再导出 TXT。")
             return
 
         default_name = "整理后.txt"
+        default_dir = self.view_store.get_last_open_dir() or str(Path.cwd())
         if self.document_state.source_path is not None:
             default_name = f"{self.document_state.source_path.stem}_整理后.txt"
+            default_dir = str(self.document_state.source_path.parent)
 
         save_path, _ = QFileDialog.getSaveFileName(
             self,
             "导出 TXT 文件",
-            str(Path.cwd() / default_name),
+            str(Path(default_dir) / default_name),
             "文本文件 (*.txt);;所有文件 (*.*)",
         )
         if not save_path:
@@ -1266,7 +1522,11 @@ class AppWindow(QMainWindow):
         self.statusBar().showMessage(f"已导出整理结果：{save_path}")
 
     def show_rules_dialog(self) -> None:
-        dialog = RuleManagerDialog(self.rule_set, parent=self)
+        dialog = RuleManagerDialog(
+            self.rule_set,
+            sample_lines=self.document_state.lines,
+            parent=self,
+        )
         if dialog.exec() == QDialog.Accepted:
             self.rule_set = dialog.rule_set
             self.rule_store.save(self.rule_set)
@@ -1296,7 +1556,7 @@ class AppWindow(QMainWindow):
         self.detection_table_model.set_detections(self.detections)
         self._render_source_preview(preserve_view=True)
         self._clear_result_outline("识别状态已批量更新，如需查看整理结果请重新执行整理。")
-        self._refresh_diagnostics()
+        self._mark_diagnostics_stale()
         self._refresh_summary_labels()
 
     def _batch_reset_all(self) -> None:
@@ -1313,7 +1573,7 @@ class AppWindow(QMainWindow):
         self.detection_table_model.set_detections(self.detections)
         self._render_source_preview(preserve_view=True)
         self._clear_result_outline("已全部重置，如需查看整理结果请重新执行整理。")
-        self._refresh_diagnostics()
+        self._mark_diagnostics_stale()
         self._refresh_summary_labels()
 
     def _change_selected_detection_status(self, new_status: DetectionStatus) -> None:
@@ -1343,7 +1603,7 @@ class AppWindow(QMainWindow):
             self.detection_table_model.refresh_row(row)
         self._render_source_preview(preserve_view=True)
         self._clear_result_outline("识别状态已更新，如需查看整理后的章节和正文，请重新执行整理。")
-        self._refresh_diagnostics()
+        self._mark_diagnostics_stale()
         self._refresh_editor_panel()
         self._refresh_summary_labels()
         if len(changed_rows) > 1:
@@ -1355,16 +1615,24 @@ class AppWindow(QMainWindow):
         Each task is tagged with the current generation token. Its finished/error
         result is dispatched to the real slot only if the token still matches when
         the queued signal arrives on the main thread; otherwise the task was
-        cancelled (or superseded) and its result is dropped.
+        cancelled (or superseded) and its result is dropped. Scan / layout tasks
+        also receive a cooperative cancel flag and emit progress.
         """
         self._task_generation += 1
         generation = self._task_generation
+        self._current_cancel_event = threading.Event()
+        if hasattr(task, "cancel_event"):
+            task.cancel_event = self._current_cancel_event
         task.signals.finished.connect(
             lambda *args, g=generation: self._on_task_signal(g, finished_slot, args)
         )
         task.signals.error.connect(
             lambda message, g=generation: self._on_task_signal(g, error_slot, (message,))
         )
+        if hasattr(task.signals, "progress"):
+            task.signals.progress.connect(
+                lambda done, total, g=generation: self._on_progress(g, done, total)
+            )
         self._active_tasks.append(task)
         self.thread_pool.start(task)
 
@@ -1373,16 +1641,24 @@ class AppWindow(QMainWindow):
             return  # the originating task was cancelled or superseded
         slot(*args)
 
+    def _on_progress(self, generation: int, done: int, total: int) -> None:
+        if generation != self._task_generation or total <= 0:
+            return
+        # First progress tick flips the bar from indeterminate to determinate.
+        self.progress_bar.setRange(0, total)
+        self.progress_bar.setValue(min(done, total))
+
     def _request_cancel(self) -> None:
         """Abandon the in-flight scan / layout / AI task and free the UI.
 
-        QThreadPool tasks cannot be force-killed, so we bump the generation token
-        to invalidate the running task's pending result and reset the UI at once.
-        The worker keeps running to completion in the background, but its result
-        is discarded by _on_task_signal.
+        Sets the cooperative cancel flag so the worker loop stops doing CPU work,
+        then bumps the generation token so any result still queued is discarded by
+        _on_task_signal, and resets the UI at once.
         """
         if not self._busy:
             return
+        if self._current_cancel_event is not None:
+            self._current_cancel_event.set()
         self._task_generation += 1
         self._active_tasks.clear()
         self._close_ai_progress()
@@ -1417,46 +1693,97 @@ class AppWindow(QMainWindow):
 
     def _set_busy(self, busy: bool, message: str) -> None:
         self._busy = busy
-        self.open_action.setEnabled(not busy)
-        self.scan_action.setEnabled(not busy)
-        self.apply_action.setEnabled(not busy)
-        self.export_action.setEnabled(not busy)
-        self.rules_action.setEnabled(not busy)
-        self.detect_chapter_checkbox.setEnabled(not busy)
-        self.detect_ads_checkbox.setEnabled(not busy)
-        self.cleanup_blank_lines_checkbox.setEnabled(not busy)
-        self.normalize_indent_checkbox.setEnabled(not busy)
-        self.convert_chinese_combo.setEnabled(not busy)
-        self.strip_invisible_checkbox.setEnabled(not busy)
-        self.decode_html_checkbox.setEnabled(not busy)
-        self.remove_cjk_spaces_checkbox.setEnabled(not busy)
-        self.confirm_button.setEnabled(not busy)
-        self.ignore_button.setEnabled(not busy)
-        self.reset_button.setEnabled(not busy)
-        self.batch_confirm_noise_button.setEnabled(not busy)
-        self.batch_ignore_chapter_button.setEnabled(not busy)
-        self.batch_reset_all_button.setEnabled(not busy)
-        self.chapter_list.setEnabled(not busy)
-        self.detection_table.setEnabled(not busy)
-        self.chapter_search_input.setEnabled(not busy)
-        self.result_outline_search_input.setEnabled(not busy)
-        self.detection_search_input.setEnabled(not busy)
-        self.editor_paragraph_input.setEnabled(not busy)
-        self._update_undo_redo_controls()
-        self.save_paragraph_button.setEnabled(not busy)
-        self.insert_paragraph_button.setEnabled(not busy)
-        self.delete_paragraph_button.setEnabled(not busy)
-        self.edit_section_button.setEnabled(not busy)
-        self.delete_selected_button.setEnabled(not busy)
-        self.add_ai_sample_button.setEnabled(not busy)
-        self.clear_ai_samples_button.setEnabled((not busy) and bool(self.ai_regex_samples))
-        self.ai_detect_action.setEnabled(not busy)
-        self.ai_settings_action.setEnabled(not busy)
-        self.shortcut_settings_action.setEnabled(not busy)
-        self.source_search_input.setEnabled(not busy)
-        self._update_search_controls()
-        self.cancel_button.setVisible(busy)
+        self._sync_enabled_states()
+        if busy:
+            # Indeterminate until the first progress tick switches it to determinate.
+            self.progress_bar.setRange(0, 0)
+            self.progress_bar.setValue(0)
+            self.progress_bar.setVisible(True)
+        else:
+            self.progress_bar.setVisible(False)
+            self.progress_bar.setRange(0, 100)
         self.statusBar().showMessage(message)
+
+    def _sync_enabled_states(self) -> None:
+        """Single source of truth for control enablement.
+
+        A control is enabled only when the app is idle (not busy) and any data it
+        needs is present: document-dependent controls require a loaded document,
+        export additionally requires an integration result, and the章节-format
+        sub-options additionally require their parent option to be checked.
+        """
+        idle = not self._busy
+        has_doc = bool(self.document_state.lines)
+        has_result = self.processed_document is not None
+        doc_ready = idle and has_doc
+
+        # Always available while idle — these work without a document.
+        for action in (
+            self.open_action,
+            self.rules_action,
+            self.ai_settings_action,
+            self.shortcut_settings_action,
+        ):
+            action.setEnabled(idle)
+
+        # Processing options: editable whenever idle (may be pre-set before opening).
+        for cb in (
+            self.strip_invisible_checkbox,
+            self.decode_html_checkbox,
+            self.remove_cjk_spaces_checkbox,
+            self.cleanup_blank_lines_checkbox,
+            self.normalize_indent_checkbox,
+            self.detect_chapter_checkbox,
+            self.detect_ads_checkbox,
+            self.normalize_chapter_title_checkbox,
+            self.renumber_chapters_checkbox,
+            self.split_long_lines_checkbox,
+            self.auto_confirm_noise_checkbox,
+        ):
+            cb.setEnabled(idle)
+        self.convert_chinese_combo.setEnabled(idle)
+        # Dependent sub-options also require their parent to be checked.
+        self.force_normalize_checkbox.setEnabled(
+            idle and self.normalize_chapter_title_checkbox.isChecked()
+        )
+        self.force_prefix_numbering_checkbox.setEnabled(
+            idle and self.renumber_chapters_checkbox.isChecked()
+        )
+
+        # Require a loaded document.
+        for widget in (
+            self.scan_action,
+            self.apply_action,
+            self.ai_detect_action,
+            self.detection_table,
+            self.confirm_button,
+            self.ignore_button,
+            self.reset_button,
+            self.batch_confirm_noise_button,
+            self.batch_ignore_chapter_button,
+            self.batch_reset_all_button,
+            self.chapter_list,
+            self.chapter_search_input,
+            self.result_outline_search_input,
+            self.detection_search_input,
+            self.source_search_input,
+            self.editor_paragraph_input,
+            self.add_ai_sample_button,
+            self.save_paragraph_button,
+            self.edit_section_button,
+            self.delete_selected_button,
+        ):
+            widget.setEnabled(doc_ready)
+        self.clear_ai_samples_button.setEnabled(doc_ready and bool(self.ai_regex_samples))
+
+        # Export requires an integration result.
+        self.export_action.setEnabled(idle and has_result)
+
+        # Undo/redo and search arrows have their own finer availability logic.
+        self._update_undo_redo_controls()
+        self._update_search_controls()
+
+        self.cancel_button.setVisible(self._busy)
 
     @staticmethod
     def _carry_over_statuses(
@@ -1501,6 +1828,15 @@ class AppWindow(QMainWindow):
 
         max_line = max(1, len(document.lines))
         focus_line = max(1, min(self.pending_scan_focus_line, max_line))
+        # On a fresh open (focus defaulting to the top), prefer the first chapter
+        # title so the preview opens on chapter 1 rather than line 1 of front matter.
+        if self.pending_scan_focus_line <= 1:
+            first_chapter_line = min(
+                (item.line_number for item in detections if item.kind == DetectionKind.CHAPTER),
+                default=None,
+            )
+            if first_chapter_line is not None:
+                focus_line = max(1, min(first_chapter_line, max_line))
         self.source_focus_line = focus_line
         self.result_focus_source_line = focus_line
         self.current_paragraph_line = focus_line
@@ -1509,9 +1845,8 @@ class AppWindow(QMainWindow):
         self.detection_table_model.set_detections(self.detections)
         self._update_detection_filter_summary()
         self._render_source_preview()
-        self._refresh_editor_panel()
         self._clear_result_outline("扫描完成。执行整理后，这里会显示整理后的章节速览。")
-        self._refresh_diagnostics()
+        self._mark_diagnostics_stale()
         self._refresh_summary_labels()
         self._ensure_detection_selection()
         self._set_busy(False, f"扫描完成：共 {len(document.lines)} 行，识别到 {len(detections)} 条结果。")
@@ -1697,8 +2032,9 @@ class AppWindow(QMainWindow):
         replace_table.setColumnCount(2)
         replace_table.setHorizontalHeaderLabels(["原文本", "替换后"])
         replace_table.verticalHeader().setVisible(False)
-        replace_table.setColumnWidth(0, 360)
-        replace_table.setColumnWidth(1, 320)
+        replace_header = replace_table.horizontalHeader()
+        replace_header.setSectionResizeMode(0, QHeaderView.Stretch)
+        replace_header.setSectionResizeMode(1, QHeaderView.Stretch)
         replace_table.setRowCount(len(selected_lines))
         for row_index, line_number in enumerate(selected_lines):
             text = ""
@@ -2135,10 +2471,32 @@ class AppWindow(QMainWindow):
             list_item.setData(Qt.UserRole + 1, item.text)
             self.chapter_list.addItem(list_item)
 
-        self.chapter_list.blockSignals(False)
+        # Keep signals blocked across the filter + highlight so neither the filter's
+        # auto-selection nor our highlight fires _handle_selected_chapter (which would
+        # snap the preview to a chapter). The caller renders the preview itself.
         self._apply_chapter_list_filter()
-        # 填充完毕后手动同步焦点，确保无论 signal 是否触发预览都正确
-        self._handle_selected_chapter(self.chapter_list.currentRow())
+        self._select_chapter_row_for_line(self.source_focus_line)
+        self.chapter_list.blockSignals(False)
+
+    def _select_chapter_row_for_line(self, line_number: int) -> None:
+        """Highlight the chapter-list row whose chapter contains line_number.
+
+        Selection is set with signals blocked (preserving any outer block state), so
+        it only moves the highlight and never triggers _handle_selected_chapter.
+        """
+        target_row = -1
+        best_line = -1
+        for row in range(self.chapter_list.count()):
+            item = self.chapter_list.item(row)
+            if item is None or item.isHidden():
+                continue
+            chapter_line = item.data(Qt.UserRole)
+            if isinstance(chapter_line, int) and best_line < chapter_line <= line_number:
+                best_line = chapter_line
+                target_row = row
+        was_blocked = self.chapter_list.blockSignals(True)
+        self.chapter_list.setCurrentRow(target_row)
+        self.chapter_list.blockSignals(was_blocked)
 
     def _populate_result_outline(self) -> None:
         if self.processed_document is None:
@@ -2181,35 +2539,86 @@ class AppWindow(QMainWindow):
         self.result_outline_summary_label.setText("整理后章节：0")
         self._set_result_html(f"<div class='meta'>{escape(message)}</div>")
 
+    def _mark_diagnostics_stale(self) -> None:
+        """Flag diagnostics as outdated without paying the (heavy) analysis now.
+
+        Called on every import/edit. The actual analysis is deferred until the
+        诊断 tab is viewed (or, if it is already visible, until edits settle via a
+        short debounce) — keeping the simhash pass off the import/edit hot path.
+        """
+        self._diagnostics_stale = True
+        if self._diagnostics_tab_visible():
+            # The user is looking at diagnostics: recompute, but debounce so a
+            # burst of edits triggers a single run after they pause.
+            self._diag_debounce_timer.start()
+        else:
+            self.diagnostics_summary_label.setText("内容已更新，切换到「诊断」页将重新分析。")
+
+    def _diagnostics_tab_visible(self) -> bool:
+        return self.preview_tabs.currentWidget() is self.diagnostics_tab
+
+    def _on_preview_tab_changed(self, _index: int) -> None:
+        if self._diagnostics_tab_visible() and self._diagnostics_stale and not self._busy:
+            self._refresh_diagnostics()
+
+    def _run_diagnostics_if_visible(self) -> None:
+        if self._diagnostics_tab_visible() and self._diagnostics_stale and not self._busy:
+            self._refresh_diagnostics()
+
     def _refresh_diagnostics(self) -> None:
         if not self.document_state.lines:
             self._clear_diagnostics("诊断：请先打开文件并扫描。")
+            self._diagnostics_stale = False
             return
 
-        items: list[DiagnosticItem] = []
-        items.extend(
-            self.rule_diagnostic_service.diagnose(
-                document=self.document_state,
-                detections=self.detections,
-                rule_set=self.rule_set,
-            )
+        # Diagnostics (esp. duplicate-content simhash) are heavy on large documents,
+        # so run them off the UI thread. A generation token drops superseded results;
+        # the previous run's cancel flag is set so an outdated analysis stops promptly.
+        self._diagnostics_stale = False
+        self._diag_generation += 1
+        generation = self._diag_generation
+        if self._diag_cancel_event is not None:
+            self._diag_cancel_event.set()
+        self._diag_cancel_event = threading.Event()
+        self.diagnostics_summary_label.setText("诊断分析中…")
+
+        task = DiagnosticTask(
+            document=self.document_state,
+            detections=[replace(item) for item in self.detections],
+            sections=self.chapter_sections,
+            rule_set=self.rule_set,
+            cancel_event=self._diag_cancel_event,
+            record_cache=self._dup_record_cache,
         )
-        items.extend(
-            self.chapter_diagnostic_service.diagnose(
-                document=self.document_state,
-                detections=self.detections,
-                sections=self.chapter_sections,
-            )
+        self._diag_tasks.append(task)
+        task.signals.finished.connect(
+            lambda items, g=generation, t=task: self._on_diagnostics_ready(g, items, t)
         )
-        items.extend(
-            self.duplicate_diagnostic_service.diagnose(
-                document=self.document_state,
-                detections=self.detections,
-                sections=self.chapter_sections,
-            )
+        task.signals.error.connect(
+            lambda message, g=generation, t=task: self._on_diagnostics_error(g, message, t)
         )
+        task.signals.cancelled.connect(lambda t=task: self._forget_diag_task(t))
+        self.thread_pool.start(task)
+
+    def _forget_diag_task(self, task) -> None:
+        try:
+            self._diag_tasks.remove(task)
+        except ValueError:
+            pass
+
+    def _on_diagnostics_ready(self, generation: int, items: list, task=None) -> None:
+        self._forget_diag_task(task)
+        if generation != self._diag_generation:
+            return  # superseded by a newer scan / edit
         self.diagnostic_items = sorted(items, key=self._diagnostic_sort_key)
         self._populate_diagnostics()
+
+    def _on_diagnostics_error(self, generation: int, message: str, task=None) -> None:
+        self._forget_diag_task(task)
+        if generation != self._diag_generation:
+            return
+        self.diagnostic_items = []
+        self._clear_diagnostics(f"诊断分析失败：{message}")
 
     def _clear_diagnostics(self, message: str) -> None:
         self.diagnostic_items = []
@@ -2245,7 +2654,12 @@ class AppWindow(QMainWindow):
 
         self.diagnostics_summary_label.setText(self._diagnostic_summary_text())
         if self.diagnostic_items:
+            # Select the first row WITHOUT emitting selectionChanged — otherwise
+            # _handle_selected_diagnostic would yank the source preview to the first
+            # diagnostic's line on every scan/edit. User clicks still navigate.
+            self.diagnostics_table.blockSignals(True)
             self.diagnostics_table.selectRow(0)
+            self.diagnostics_table.blockSignals(False)
             self._render_diagnostic_detail(self.diagnostic_items[0])
         else:
             self._set_diag_html("<div class='meta'>未发现明显结构、重复内容或规则风险。</div>")
@@ -2325,11 +2739,18 @@ class AppWindow(QMainWindow):
 
         preface_content = item.data(Qt.UserRole + 2)
         if isinstance(preface_content, str):
-            body = (
-                "<div class='meta'>前言（第一章之前的内容）</div>"
-                f"<div class='line'><span>{escape(preface_content).replace(chr(10), '<br/>')}</span></div>"
-            )
-            self._set_result_html(body)
+            if self.diff_checkbox.isChecked():
+                self._render_chapter_diff(
+                    self._preface_before_lines(),
+                    preface_content.split("\n"),
+                    "前言（第一章之前的内容）— 前后对照",
+                )
+            else:
+                body = (
+                    "<div class='meta'>前言（第一章之前的内容）</div>"
+                    f"<div class='line'><span>{escape(preface_content).replace(chr(10), '<br/>')}</span></div>"
+                )
+                self._set_result_html(body)
             self._refresh_editor_panel()
             return
 
@@ -2344,8 +2765,88 @@ class AppWindow(QMainWindow):
             self.source_focus_line = chapter.source_line_number
             self.result_focus_source_line = chapter.source_line_number
             self.current_paragraph_line = chapter.source_line_number
-        self._render_result_chapter_preview(chapter)
+        if self.diff_checkbox.isChecked():
+            before_lines, after_lines = self._chapter_before_after(chapter)
+            self._render_chapter_diff(before_lines, after_lines, f"{chapter.title} — 前后对照")
+        else:
+            self._render_result_chapter_preview(chapter)
         self._refresh_editor_panel()
+
+    def _on_diff_toggled(self, _checked: bool) -> None:
+        self.view_store.set_diff_view(self.diff_checkbox.isChecked())
+        row = self.result_chapter_list.currentRow()
+        if row >= 0:
+            self._handle_selected_result_chapter(row)
+
+    def _preface_before_lines(self) -> list[str]:
+        """Original source lines that precede the first detected chapter title."""
+        chapters = self.processed_document.chapters if self.processed_document else []
+        first_src = next((c.source_line_number for c in chapters if c.source_line_number), None)
+        if first_src is None:
+            return list(self.document_state.lines)
+        return self.document_state.lines[: first_src - 1]
+
+    def _chapter_before_after(self, chapter) -> tuple[list[str], list[str]]:
+        """Return (original source lines, integrated lines) for one chapter.
+
+        'before' is the raw source range from this chapter's title up to (but not
+        including) the next chapter's title — so it still contains removed noise
+        and the un-normalized title. 'after' is the integrated chapter content.
+        """
+        chapters = self.processed_document.chapters
+        idx = next(
+            (i for i, c in enumerate(chapters) if c.output_line_index == chapter.output_line_index),
+            -1,
+        )
+        after_lines = chapter.content_text.split("\n")
+        before_lines: list[str] = []
+        start = chapter.source_line_number
+        if start is not None:
+            next_src = None
+            if 0 <= idx and idx + 1 < len(chapters):
+                next_src = chapters[idx + 1].source_line_number
+            end = next_src if next_src else len(self.document_state.lines) + 1
+            before_lines = self.document_state.lines[start - 1 : end - 1]
+        return before_lines, after_lines
+
+    def _render_chapter_diff(self, before_lines: list[str], after_lines: list[str], meta_text: str) -> None:
+        # Compare on stripped, non-blank lines so pure indentation / blank-line changes
+        # count as "unchanged" (white) and the diff highlights real content changes.
+        before = [line.strip() for line in before_lines if line.strip()]
+        after = [line.strip() for line in after_lines if line.strip()]
+        matcher = difflib.SequenceMatcher(a=before, b=after, autojunk=False)
+        rows: list[str] = []
+        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+            if tag == "equal":
+                rows.extend(self._diff_row("diff-ctx", " ", line) for line in after[j1:j2])
+            elif tag == "delete":
+                rows.extend(self._diff_row("diff-del", "-", line) for line in before[i1:i2])
+            elif tag == "insert":
+                rows.extend(self._diff_row("diff-add", "+", line) for line in after[j1:j2])
+            elif tag == "replace":
+                # Interleave: each original line (red) immediately followed by its
+                # modified counterpart (green); any leftover lines trail as pure +/-.
+                old, new = before[i1:i2], after[j1:j2]
+                paired = min(len(old), len(new))
+                for k in range(paired):
+                    rows.append(self._diff_row("diff-del", "-", old[k]))
+                    rows.append(self._diff_row("diff-add", "+", new[k]))
+                rows.extend(self._diff_row("diff-del", "-", line) for line in old[paired:])
+                rows.extend(self._diff_row("diff-add", "+", line) for line in new[paired:])
+        body = f"<div class='meta'>{escape(meta_text)}</div>"
+        if rows:
+            body += "".join(rows)
+        else:
+            body += "<div class='meta'>本章整理前后没有差异。</div>"
+        self._set_result_html(body)
+
+    @staticmethod
+    def _diff_row(css_class: str, prefix: str, text: str) -> str:
+        shown = escape(text) if text.strip() else "&nbsp;"
+        return (
+            f"<div class='diff-row {css_class}'>"
+            f"<span class='diff-prefix'>{escape(prefix)}</span>{shown}</div>"
+        )
 
     def _apply_chapter_list_filter(self) -> None:
         query = self.chapter_search_input.text().strip().lower()
@@ -2430,8 +2931,6 @@ class AppWindow(QMainWindow):
             self.editor_current_line_label.setText("当前行：未选中")
             self.editor_paragraph_input.clear()
             self.save_paragraph_button.setEnabled(False)
-            self.insert_paragraph_button.setEnabled(False)
-            self.delete_paragraph_button.setEnabled(False)
             self.edit_section_button.setEnabled(False)
             self.delete_selected_button.setEnabled(False)
             self._update_undo_redo_controls()
@@ -2443,8 +2942,6 @@ class AppWindow(QMainWindow):
         self.editor_paragraph_input.setPlainText(self.document_state.lines[self.current_paragraph_line - 1])
 
         self.save_paragraph_button.setEnabled(not self._busy)
-        self.insert_paragraph_button.setEnabled(not self._busy)
-        self.delete_paragraph_button.setEnabled(not self._busy)
         self.edit_section_button.setEnabled(not self._busy)
         self.delete_selected_button.setEnabled(not self._busy)
         self._update_undo_redo_controls()
@@ -2456,7 +2953,7 @@ class AppWindow(QMainWindow):
 
         new_text = self.editor_paragraph_input.toPlainText().strip()
         if not new_text:
-            QMessageBox.information(self, "当前行为空", "当前行内容不能为空；如需删除请使用“删除当前行”。")
+            QMessageBox.information(self, "当前行为空", "当前行内容不能为空；如需删除请使用“删除选中行”。")
             return
 
         new_document = self.editor_service.update_line(
@@ -2470,51 +2967,6 @@ class AppWindow(QMainWindow):
             focus_line=self.current_paragraph_line,
             edit_kind="update",
             affected_line=self.current_paragraph_line,
-        )
-
-    def insert_paragraph_below(self) -> None:
-        if not self.document_state.lines:
-            QMessageBox.information(self, "无法新增", "当前没有可编辑的内容。")
-            return
-
-        new_text = self.editor_paragraph_input.toPlainText().strip()
-        if not new_text:
-            QMessageBox.information(self, "内容为空", "请输入要新增的这一行内容。")
-            return
-
-        anchor_line = self.current_paragraph_line
-        if anchor_line is None:
-            anchor_line = max(1, min(self.source_focus_line, len(self.document_state.lines)))
-
-        new_document, focus_line = self.editor_service.insert_line_after(
-            self.document_state,
-            anchor_line,
-            new_text,
-        )
-        self._commit_document_edit(
-            description="在下方新增一行",
-            new_document=new_document,
-            focus_line=focus_line,
-            edit_kind="insert",
-            affected_line=focus_line,
-        )
-
-    def delete_current_paragraph(self) -> None:
-        if self.current_paragraph_line is None:
-            QMessageBox.information(self, "没有选中行", "请先在内容预览中点击一行，或在右侧列表中选中一行。")
-            return
-
-        deleted_line = self.current_paragraph_line
-        new_document, focus_line = self.editor_service.delete_line(
-            self.document_state,
-            deleted_line,
-        )
-        self._commit_document_edit(
-            description="删除当前行",
-            new_document=new_document,
-            focus_line=focus_line,
-            edit_kind="delete",
-            affected_line=deleted_line,
         )
 
     def undo_last_edit(self) -> None:
@@ -2667,8 +3119,6 @@ class AppWindow(QMainWindow):
         self._update_undo_redo_controls()
         self.document_state = new_document
         self.processed_document = None
-        self.editor_status_label.setVisible(True)
-        self.editor_status_label.setText(f"{description}已完成，正在重新扫描…")
         self._start_scan_task(document=new_document, focus_line=focus_line)
 
     def _commit_document_edit(
@@ -2692,11 +3142,23 @@ class AppWindow(QMainWindow):
         )
         self.redo_stack.clear()
         self._update_undo_redo_controls()
+        # A pure content edit (update, line not a chapter title before or after)
+        # leaves the chapter list unchanged, so it can skip the list rebuild.
+        # insert/delete shift line numbers (and thus every chapter label), so they
+        # always rebuild.
+        was_chapter = any(
+            d.kind == DetectionKind.CHAPTER and d.line_number == affected_line
+            for d in self.detections
+        )
         self.document_state = new_document
         self._apply_incremental_detection_change(edit_kind, affected_line)
+        is_chapter = any(
+            d.kind == DetectionKind.CHAPTER and d.line_number == affected_line
+            for d in self.detections
+        )
+        structure_changed = edit_kind != "update" or was_chapter or is_chapter
         self.processed_document = None
-        self.editor_status_label.setText(f"{description}已完成。")
-        self._refresh_after_local_edit(focus_line)
+        self._refresh_after_local_edit(focus_line, rebuild_chapter_list=structure_changed)
 
     def _apply_incremental_detection_change(self, edit_kind: str, affected_line: int) -> None:
         """Maintain self.detections in place for a single-line edit, without a full re-scan.
@@ -2740,8 +3202,14 @@ class AppWindow(QMainWindow):
                     item.status = DetectionStatus.CONFIRMED
                 self.detections.append(item)
 
-    def _refresh_after_local_edit(self, focus_line: int) -> None:
-        """Synchronously refresh all views after an in-place edit/undo (no background scan)."""
+    def _refresh_after_local_edit(self, focus_line: int, *, rebuild_chapter_list: bool = True) -> None:
+        """Synchronously refresh all views after an in-place edit/undo (no background scan).
+
+        ``rebuild_chapter_list`` is False for a pure content edit that leaves the
+        chapter structure untouched: the chapter list is identical, so we only move
+        the highlight instead of recreating every QListWidgetItem (O(n) on the UI
+        thread). Undo/redo and structure-changing edits pass True.
+        """
         self.processed_document = None
         # clear any stale duplicate-warning suffix before re-annotating, since we reuse
         # detection objects across edits (a full scan would start from fresh reasons).
@@ -2757,13 +3225,16 @@ class AppWindow(QMainWindow):
         self.current_paragraph_line = focus_line
 
         self._rebuild_detection_caches()
-        self._populate_chapter_list()
+        if rebuild_chapter_list:
+            self._populate_chapter_list()
+        else:
+            self._select_chapter_row_for_line(self.source_focus_line)
         self.detection_table_model.set_detections(self.detections)
         self._update_detection_filter_summary()
         self._render_source_preview()
         self._refresh_editor_panel()
         self._clear_result_outline("已修改，整理结果需重新执行整理。")
-        self._refresh_diagnostics()
+        self._mark_diagnostics_stale()
         self._refresh_summary_labels()
         self._ensure_detection_selection()
         self._recompute_search_matches(jump_to_first=False)
@@ -2865,19 +3336,31 @@ class AppWindow(QMainWindow):
         total_lines = len(self.document_state.lines)
         section = self._current_section()
         if section is not None:
-            preview_range = (section.start_line, section.end_line)
+            start_line, end_line = section.start_line, section.end_line
+            truncated = False
+            if end_line - start_line + 1 > _MAX_PREVIEW_LINES:
+                # Window an oversized section around the focus line so we never render
+                # tens of thousands of rows; keep the window clamped inside the section.
+                win_start, win_end = self._slice_window(
+                    total_lines=total_lines,
+                    focus_line=self.source_focus_line,
+                    window_size=_MAX_PREVIEW_LINES,
+                )
+                start_line = max(win_start, section.start_line)
+                end_line = min(win_end, section.end_line)
+                truncated = True
+            preview_range = (start_line, end_line)
             preserve_scroll = preserve_view and self.source_preview_range == preview_range
-            return (
-                preview_range,
-                preserve_scroll,
-                self._chapter_preview_meta_text(
-                    "原文章节",
-                    section.title,
-                    section.start_line,
-                    section.end_line,
-                    total_lines,
-                ),
+            meta = self._chapter_preview_meta_text(
+                "原文章节",
+                section.title,
+                start_line,
+                end_line,
+                total_lines,
             )
+            if truncated:
+                meta += "（章节过长，仅显示当前位置附近；可用搜索或点击章节定位）"
+            return (preview_range, preserve_scroll, meta)
 
         preview_range, preserve_scroll = self._resolve_preview_range(
             current_range=self.source_preview_range,

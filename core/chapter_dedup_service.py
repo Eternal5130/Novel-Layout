@@ -36,15 +36,16 @@ def annotate_duplicates(items: list[DetectionItem]) -> list[DetectionItem]:
     with a warning listing the first duplicate's line number.
     Only CHAPTER items are considered; NOISE items are returned unchanged.
     """
-    chapters = [item for item in items if item.kind == DetectionKind.CHAPTER]
-
-    # Map normalized title -> list of (index_in_items, line_number)
+    # Map normalized title -> list of (index_in_items, line_number).
+    # Single pass with enumerate keeps this O(n); items.index() in a loop made it
+    # O(detections²), which dominated scan/edit time on many-chapter novels.
     normalized: dict[str, list[tuple[int, int]]] = {}
-    for item in chapters:
+    for idx, item in enumerate(items):
+        if item.kind != DetectionKind.CHAPTER:
+            continue
         key = _normalize_for_dedup(item.text)
         if not key:
             continue
-        idx = items.index(item)
         normalized.setdefault(key, []).append((idx, item.line_number))
 
     for key, occurrences in normalized.items():

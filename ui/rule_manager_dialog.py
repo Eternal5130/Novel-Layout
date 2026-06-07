@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+import re
+
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
@@ -8,8 +10,10 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QHBoxLayout,
     QHeaderView,
+    QLabel,
     QLineEdit,
     QComboBox,
+    QPlainTextEdit,
     QPushButton,
     QTabWidget,
     QTableWidget,
@@ -21,6 +25,12 @@ from PySide6.QtWidgets import (
 
 from models.rule_set import ReplaceRule, RuleSet, ScanRule
 from ui import tokens
+
+_PREVIEW_LIMIT = 50
+# Mirrors ChapterScanService.detect_line: chapter titles are only matched on
+# lines whose stripped length is within this bound.
+_CHAPTER_MAX_LEN = 40
+_ERROR_COLOR = "#d1242f"
 
 
 _COL_ENABLED = 0
@@ -70,12 +80,20 @@ _TABLE_STYLE = f"""
 
 
 class _EditRuleDialog(QDialog):
-    """Dialog to add or edit a rule."""
+    """Dialog to add or edit a rule, with a live preview of current-text hits."""
 
-    def __init__(self, rule: ScanRule | None = None, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        rule: ScanRule | None = None,
+        mode: str = "match",
+        sample_lines: list[str] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self.setWindowTitle("编辑规则" if rule else "新增规则")
-        self.setMinimumWidth(420)
+        self.setMinimumWidth(460)
+        self._mode = mode  # "match" = 章节标题（行首匹配），"search" = 冗余内容（任意位置）
+        self._sample_lines = sample_lines or []
 
         layout = QVBoxLayout(self)
         form = QFormLayout()
@@ -95,6 +113,16 @@ class _EditRuleDialog(QDialog):
 
         layout.addLayout(form)
 
+        self._preview_status = QLabel("")
+        self._preview_status.setWordWrap(True)
+        layout.addWidget(self._preview_status)
+
+        self._preview_box = QPlainTextEdit()
+        self._preview_box.setReadOnly(True)
+        self._preview_box.setPlaceholderText("命中预览")
+        self._preview_box.setMinimumHeight(140)
+        layout.addWidget(self._preview_box)
+
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.button(QDialogButtonBox.Ok).setText("确认")
         buttons.button(QDialogButtonBox.Cancel).setText("取消")
@@ -108,6 +136,62 @@ class _EditRuleDialog(QDialog):
                 self._kind_combo.setCurrentIndex(idx)
             self._pattern_edit.setText(rule.pattern)
             self._desc_edit.setText(rule.description)
+
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(250)
+        self._preview_timer.timeout.connect(self._update_preview)
+        self._pattern_edit.textChanged.connect(self._preview_timer.start)
+        self._kind_combo.currentIndexChanged.connect(self._preview_timer.start)
+        self._update_preview()
+
+    def _update_preview(self) -> None:
+        pattern_text = self._pattern_edit.text()
+        if not pattern_text:
+            self._preview_status.setStyleSheet(f"color: {tokens.TEXT_SECONDARY};")
+            self._preview_status.setText("输入内容后可在这里预览命中行。")
+            self._preview_box.setPlainText("")
+            return
+        if not self._sample_lines:
+            self._preview_status.setStyleSheet(f"color: {tokens.TEXT_SECONDARY};")
+            self._preview_status.setText("打开文件后可在这里预览命中行。")
+            self._preview_box.setPlainText("")
+            return
+        kind = self._kind_combo.currentData()
+        try:
+            regex = re.escape(pattern_text) if kind == "keyword" else pattern_text
+            compiled = re.compile(regex, re.IGNORECASE)
+        except re.error as exc:
+            self._preview_status.setStyleSheet(f"color: {_ERROR_COLOR};")
+            self._preview_status.setText(f"正则编译失败：{exc}")
+            self._preview_box.setPlainText("")
+            return
+
+        hits: list[str] = []
+        total = 0
+        for line in self._sample_lines:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if self._mode == "match":
+                if len(stripped) > _CHAPTER_MAX_LEN:
+                    continue
+                matched = compiled.match(stripped) is not None
+            else:
+                matched = compiled.search(stripped) is not None
+            if matched:
+                total += 1
+                if len(hits) < _PREVIEW_LIMIT:
+                    hits.append(stripped)
+
+        self._preview_status.setStyleSheet(f"color: {tokens.TEXT_SECONDARY};")
+        if total == 0:
+            self._preview_status.setText("当前文本中没有命中行。")
+        elif total > len(hits):
+            self._preview_status.setText(f"命中 {total} 行（显示前 {len(hits)} 条）")
+        else:
+            self._preview_status.setText(f"命中 {total} 行")
+        self._preview_box.setPlainText("\n".join(hits))
 
     def _on_accept(self) -> None:
         if not self._pattern_edit.text().strip():
@@ -128,8 +212,16 @@ class _EditRuleDialog(QDialog):
 class _RuleTab(QWidget):
     """A tab containing one QTableWidget for a list of rules plus action buttons."""
 
-    def __init__(self, rules: list[ScanRule], parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        rules: list[ScanRule],
+        mode: str = "match",
+        sample_lines: list[str] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
+        self._mode = mode
+        self._sample_lines = sample_lines or []
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
@@ -254,7 +346,7 @@ class _RuleTab(QWidget):
         self._btn_down.setEnabled(has_sel and row < self._table.rowCount() - 1)
 
     def _add_rule(self) -> None:
-        dlg = _EditRuleDialog(parent=self)
+        dlg = _EditRuleDialog(mode=self._mode, sample_lines=self._sample_lines, parent=self)
         if dlg.exec() == QDialog.Accepted:
             self._append_row(dlg.get_rule())
             self._table.selectRow(self._table.rowCount() - 1)
@@ -265,7 +357,7 @@ class _RuleTab(QWidget):
         if row < 0:
             return
         original = self._rule_at(row)
-        dlg = _EditRuleDialog(rule=original, parent=self)
+        dlg = _EditRuleDialog(rule=original, mode=self._mode, sample_lines=self._sample_lines, parent=self)
         if dlg.exec() == QDialog.Accepted:
             self._set_row(row, dlg.get_rule(original))
             self._table.selectRow(row)
@@ -307,10 +399,16 @@ _REPLACE_HEADERS = ["启用", "匹配正则", "替换为", "说明"]
 
 
 class _EditReplaceRuleDialog(QDialog):
-    def __init__(self, rule: ReplaceRule | None = None, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        rule: ReplaceRule | None = None,
+        sample_lines: list[str] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self.setWindowTitle("编辑替换规则" if rule else "新增替换规则")
-        self.setMinimumWidth(480)
+        self.setMinimumWidth(520)
+        self._sample_lines = sample_lines or []
 
         layout = QVBoxLayout(self)
         form = QFormLayout()
@@ -329,6 +427,16 @@ class _EditReplaceRuleDialog(QDialog):
 
         layout.addLayout(form)
 
+        self._preview_status = QLabel("")
+        self._preview_status.setWordWrap(True)
+        layout.addWidget(self._preview_status)
+
+        self._preview_box = QPlainTextEdit()
+        self._preview_box.setReadOnly(True)
+        self._preview_box.setPlaceholderText("替换预览（原文本 → 替换后）")
+        self._preview_box.setMinimumHeight(140)
+        layout.addWidget(self._preview_box)
+
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.button(QDialogButtonBox.Ok).setText("确认")
         buttons.button(QDialogButtonBox.Cancel).setText("取消")
@@ -340,6 +448,60 @@ class _EditReplaceRuleDialog(QDialog):
             self._pattern_edit.setText(rule.pattern)
             self._replacement_edit.setText(rule.replacement)
             self._desc_edit.setText(rule.description)
+
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(250)
+        self._preview_timer.timeout.connect(self._update_preview)
+        self._pattern_edit.textChanged.connect(self._preview_timer.start)
+        self._replacement_edit.textChanged.connect(self._preview_timer.start)
+        self._update_preview()
+
+    def _update_preview(self) -> None:
+        pattern_text = self._pattern_edit.text()
+        replacement = self._replacement_edit.text()
+        if not pattern_text:
+            self._preview_status.setStyleSheet(f"color: {tokens.TEXT_SECONDARY};")
+            self._preview_status.setText("输入匹配正则后可在这里预览替换效果。")
+            self._preview_box.setPlainText("")
+            return
+        if not self._sample_lines:
+            self._preview_status.setStyleSheet(f"color: {tokens.TEXT_SECONDARY};")
+            self._preview_status.setText("打开文件后可在这里预览替换效果。")
+            self._preview_box.setPlainText("")
+            return
+        try:
+            compiled = re.compile(pattern_text, re.IGNORECASE)
+        except re.error as exc:
+            self._preview_status.setStyleSheet(f"color: {_ERROR_COLOR};")
+            self._preview_status.setText(f"正则编译失败：{exc}")
+            self._preview_box.setPlainText("")
+            return
+
+        hits: list[str] = []
+        total = 0
+        for line in self._sample_lines:
+            try:
+                changed = compiled.sub(replacement, line)
+            except re.error as exc:
+                self._preview_status.setStyleSheet(f"color: {_ERROR_COLOR};")
+                self._preview_status.setText(f"替换内容有误：{exc}")
+                self._preview_box.setPlainText("")
+                return
+            if changed == line:
+                continue
+            total += 1
+            if len(hits) < _PREVIEW_LIMIT:
+                hits.append(f"{line.strip()}  →  {changed.strip()}")
+
+        self._preview_status.setStyleSheet(f"color: {tokens.TEXT_SECONDARY};")
+        if total == 0:
+            self._preview_status.setText("当前文本中没有可替换的行。")
+        elif total > len(hits):
+            self._preview_status.setText(f"改动 {total} 行（显示前 {len(hits)} 条）")
+        else:
+            self._preview_status.setText(f"改动 {total} 行")
+        self._preview_box.setPlainText("\n".join(hits))
 
     def _on_accept(self) -> None:
         if not self._pattern_edit.text().strip():
@@ -358,8 +520,14 @@ class _EditReplaceRuleDialog(QDialog):
 
 
 class _ReplaceRuleTab(QWidget):
-    def __init__(self, rules: list[ReplaceRule], parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        rules: list[ReplaceRule],
+        sample_lines: list[str] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
+        self._sample_lines = sample_lines or []
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
@@ -466,7 +634,7 @@ class _ReplaceRuleTab(QWidget):
         self._btn_down.setEnabled(has_sel and row < self._table.rowCount() - 1)
 
     def _add_rule(self) -> None:
-        dlg = _EditReplaceRuleDialog(parent=self)
+        dlg = _EditReplaceRuleDialog(sample_lines=self._sample_lines, parent=self)
         if dlg.exec() == QDialog.Accepted:
             self._append_row(dlg.get_rule())
             self._table.selectRow(self._table.rowCount() - 1)
@@ -477,7 +645,7 @@ class _ReplaceRuleTab(QWidget):
         if row < 0:
             return
         original = self._rule_at(row)
-        dlg = _EditReplaceRuleDialog(rule=original, parent=self)
+        dlg = _EditReplaceRuleDialog(rule=original, sample_lines=self._sample_lines, parent=self)
         if dlg.exec() == QDialog.Accepted:
             self._set_row(row, dlg.get_rule(original))
             self._table.selectRow(row)
@@ -513,7 +681,12 @@ class _ReplaceRuleTab(QWidget):
 
 class RuleManagerDialog(QDialog):
 
-    def __init__(self, rule_set: RuleSet, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        rule_set: RuleSet,
+        sample_lines: list[str] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self.setWindowTitle("规则管理")
         self.setMinimumSize(700, 460)
@@ -524,9 +697,9 @@ class RuleManagerDialog(QDialog):
 
         # Tabs
         self._tabs = QTabWidget()
-        self._chapter_tab = _RuleTab(rule_set.chapter_rules)
-        self._noise_tab = _RuleTab(rule_set.noise_rules)
-        self._replace_tab = _ReplaceRuleTab(rule_set.replace_rules)
+        self._chapter_tab = _RuleTab(rule_set.chapter_rules, mode="match", sample_lines=sample_lines)
+        self._noise_tab = _RuleTab(rule_set.noise_rules, mode="search", sample_lines=sample_lines)
+        self._replace_tab = _ReplaceRuleTab(rule_set.replace_rules, sample_lines=sample_lines)
         self._tabs.addTab(self._chapter_tab, "章节标题规则")
         self._tabs.addTab(self._noise_tab, "冗余内容规则")
         self._tabs.addTab(self._replace_tab, "替换规则")

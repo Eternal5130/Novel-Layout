@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from models.document_state import DocumentState
@@ -12,7 +13,7 @@ class ChapterSection:
     start_line: int
     end_line: int
     title_line_number: int | None
-    body_line_numbers: list[int]
+    body_line_numbers: Sequence[int]
 
 
 class EditorService:
@@ -206,5 +207,9 @@ class EditorService:
         start_line: int,
         end_line: int,
         title_line_number: int | None,
-    ) -> list[int]:
-        return list(range(start_line, end_line + 1))
+    ) -> Sequence[int]:
+        # A range is iterable, supports O(1) membership (used by
+        # paragraph_line_for_focus) and indexing, and — unlike list(range(...)) —
+        # allocates nothing, so building sections for a 100k-line document no
+        # longer materialises 100k ints on every scan/edit.
+        return range(start_line, end_line + 1)
