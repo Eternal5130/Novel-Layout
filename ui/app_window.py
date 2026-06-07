@@ -6,6 +6,7 @@ from html import escape
 from pathlib import Path
 
 from PySide6.QtCore import (
+    QEvent,
     QItemSelectionModel,
     QModelIndex,
     QObject,
@@ -16,7 +17,7 @@ from PySide6.QtCore import (
     Signal,
     Slot,
 )
-from PySide6.QtGui import QAction, QGuiApplication, QKeySequence, QShortcut
+from PySide6.QtGui import QAction, QFont, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -62,6 +63,7 @@ from core.rule_store import RuleStore
 from core.settings_store import SettingsStore
 from core.shortcut_store import ShortcutStore
 from core.txt_reader import TxtReader
+from core.view_store import ViewStore, clamp_preview_scale
 from models.diagnostic_item import DiagnosticCategory, DiagnosticItem, DiagnosticSeverity
 from models.rule_set import ReplaceRule, RuleSet, ScanRule
 from models.document_state import DocumentState
@@ -207,14 +209,19 @@ _DETECTION_TABLE_STYLE = f"""
     }}
 """
 
-_RESULT_HTML_CSS = f"""
+def _build_result_html_css(scale: float = 1.0) -> str:
+    body_pt = round(14 * scale)
+    meta_pt = round(12 * scale)
+    line_no_pt = round(12 * scale)
+    badge_pt = round(11 * scale)
+    return f"""
     body {{
         font-family: 'Segoe UI', 'Microsoft YaHei UI', sans-serif;
         background: {tokens.BG_SURFACE};
         color: #1e293b;
         padding: 12px 14px;
         margin: 0;
-        font-size: 14px;
+        font-size: {body_pt}px;
         line-height: 1.6;
     }}
     .meta {{
@@ -225,7 +232,7 @@ _RESULT_HTML_CSS = f"""
         border-radius: 4px;
         background: {tokens.BG_ALT_ROW};
         color: {tokens.TEXT_SECONDARY};
-        font-size: 12px;
+        font-size: {meta_pt}px;
     }}
     .line {{
         margin: 0 0 6px 0;
@@ -252,7 +259,7 @@ _RESULT_HTML_CSS = f"""
         display: inline-block;
         width: 52px;
         color: {tokens.TEXT_MUTED};
-        font-size: 12px;
+        font-size: {line_no_pt}px;
         user-select: none;
     }}
     .badge {{
@@ -260,7 +267,7 @@ _RESULT_HTML_CSS = f"""
         margin-right: 8px;
         padding: 1px 8px;
         border-radius: 999px;
-        font-size: 11px;
+        font-size: {badge_pt}px;
         font-weight: 700;
     }}
     .chapter-line {{
@@ -445,6 +452,18 @@ class AppWindow(QMainWindow):
         self.ai_settings = self.settings_store.load()
         self.shortcut_store = ShortcutStore()
         self.shortcut_settings = self.shortcut_store.load()
+        self.view_store = ViewStore()
+        # Preview zoom: a single scale factor driven by Ctrl+wheel, applied to the
+        # source preview list font and the result / diagnostic HTML, persisted across
+        # launches. Must be set before _build_ui, since placeholder renders read it.
+        self.preview_scale = self.view_store.load_preview_scale()
+        self._preview_base_pt = 0.0
+        self._last_result_html_body = ""
+        self._last_diag_html_body = ""
+        self._preview_scale_save_timer = QTimer(self)
+        self._preview_scale_save_timer.setSingleShot(True)
+        self._preview_scale_save_timer.setInterval(500)
+        self._preview_scale_save_timer.timeout.connect(self._persist_preview_scale)
         self._ai_progress: QProgressDialog | None = None
         self._pending_ai_regex_lines: list[int] = []
         self._pending_ai_rule_type = "noise"
@@ -469,11 +488,22 @@ class AppWindow(QMainWindow):
         self.result_focus_source_line = 1
         self.pending_scan_focus_line = 1
         self.source_preview_range: tuple[int, int] | None = None
+        # Full-text search over the source body (matched line numbers + cursor).
+        self._search_query = ""
+        self._search_matches: list[int] = []
+        self._search_index = 0
         self._busy = False
         self._active_tasks: list[QRunnable] = []
+        # Monotonic token identifying the in-flight cancellable task. Cancelling
+        # or starting a new task bumps it; a task's queued result is honoured only
+        # while the token still matches, so abandoned results are silently dropped.
+        self._task_generation = 0
 
         self._build_ui()
+        self._capture_preview_base_font()
+        self._install_preview_zoom_filters()
         self._init_empty_document()
+        self._apply_preview_font()
 
     def _build_ui(self) -> None:
         self._build_toolbar()
@@ -629,6 +659,11 @@ class AppWindow(QMainWindow):
     def _build_status_bar(self) -> None:
         status_bar = QStatusBar(self)
         status_bar.showMessage("请先打开 TXT 文件，确认识别结果后再执行整理。")
+        self.cancel_button = QPushButton("取消", self)
+        self.cancel_button.setToolTip("放弃当前正在进行的扫描 / 整理操作")
+        self.cancel_button.clicked.connect(self._request_cancel)
+        self.cancel_button.setVisible(False)
+        status_bar.addPermanentWidget(self.cancel_button)
         self.setStatusBar(status_bar)
 
     def _build_chapter_panel(self) -> QWidget:
@@ -666,6 +701,7 @@ class AppWindow(QMainWindow):
         ) = self._build_preview_list_tab(self._handle_source_preview_clicked)
         self.source_preview_view.setContextMenuPolicy(Qt.CustomContextMenu)
         self.source_preview_view.customContextMenuRequested.connect(self._show_source_preview_context_menu)
+        self._build_source_search_bar()
         self.result_outline_tab = QWidget(self)
         outline_layout = QHBoxLayout(self.result_outline_tab)
         outline_layout.setContentsMargins(0, 0, 0, 0)
@@ -734,6 +770,40 @@ class AppWindow(QMainWindow):
         tab_layout.addWidget(view, 1)
 
         return tab, meta_label, view, view.model()
+
+    def _build_source_search_bar(self) -> None:
+        """Add a full-text search row to the top of the source preview tab."""
+        search_row = QHBoxLayout()
+        search_row.setSpacing(6)
+
+        self.source_search_input = QLineEdit(self.source_preview_tab)
+        self.source_search_input.setPlaceholderText("在全文中查找正文…（回车跳到下一个）")
+        self.source_search_input.setClearButtonEnabled(True)
+        self.source_search_input.textChanged.connect(self._on_source_search_changed)
+        self.source_search_input.returnPressed.connect(self._goto_next_search_match)
+        search_row.addWidget(self.source_search_input, 1)
+
+        self.source_search_count_label = QLabel("", self.source_preview_tab)
+        self.source_search_count_label.setStyleSheet(
+            f"color: {tokens.TEXT_SECONDARY}; font-size: 12px;"
+        )
+        self.source_search_count_label.setMinimumWidth(64)
+        self.source_search_count_label.setAlignment(Qt.AlignCenter)
+        search_row.addWidget(self.source_search_count_label)
+
+        self.source_search_prev_button = QPushButton("上一个", self.source_preview_tab)
+        self.source_search_prev_button.setToolTip("跳到上一个匹配")
+        self.source_search_prev_button.setEnabled(False)
+        self.source_search_prev_button.clicked.connect(self._goto_prev_search_match)
+        search_row.addWidget(self.source_search_prev_button)
+
+        self.source_search_next_button = QPushButton("下一个", self.source_preview_tab)
+        self.source_search_next_button.setToolTip("跳到下一个匹配")
+        self.source_search_next_button.setEnabled(False)
+        self.source_search_next_button.clicked.connect(self._goto_next_search_match)
+        search_row.addWidget(self.source_search_next_button)
+
+        self.source_preview_tab.layout().insertLayout(0, search_row)
 
     def _build_diagnostics_tab(self) -> QWidget:
         tab = QWidget(self)
@@ -941,7 +1011,7 @@ class AppWindow(QMainWindow):
         header.setSectionResizeMode(2, QHeaderView.Stretch)
         self.detection_table.verticalHeader().setVisible(False)
         self.detection_table.setSelectionBehavior(QTableView.SelectRows)
-        self.detection_table.setSelectionMode(QTableView.SingleSelection)
+        self.detection_table.setSelectionMode(QTableView.ExtendedSelection)
         self.detection_table.setEditTriggers(QTableView.NoEditTriggers)
         self.detection_table.setAlternatingRowColors(True)
         self.detection_table.setWordWrap(False)
@@ -960,14 +1030,17 @@ class AppWindow(QMainWindow):
         button_row = QHBoxLayout()
         button_row.setSpacing(4)
         self.confirm_button = QPushButton("确认")
+        self.confirm_button.setToolTip("确认选中的识别结果（按住 Ctrl/Shift 可多选后一起确认）")
         self.confirm_button.clicked.connect(self.confirm_selected_detection)
         button_row.addWidget(self.confirm_button)
 
         self.ignore_button = QPushButton("忽略")
+        self.ignore_button.setToolTip("忽略选中的识别结果（支持多选）")
         self.ignore_button.clicked.connect(self.ignore_selected_detection)
         button_row.addWidget(self.ignore_button)
 
         self.reset_button = QPushButton("重置")
+        self.reset_button.setToolTip("把选中的识别结果重置为待处理（支持多选）")
         self.reset_button.clicked.connect(self.reset_selected_detection)
         button_row.addWidget(self.reset_button)
         detections_layout.addLayout(button_row)
@@ -1126,10 +1199,7 @@ class AppWindow(QMainWindow):
                 chapter_rules=self.rule_set.chapter_rules,
                 noise_rules=self.rule_set.noise_rules,
             )
-            task.signals.finished.connect(self._handle_scan_finished)
-            task.signals.error.connect(self._handle_task_error)
-            self._active_tasks.append(task)
-            self.thread_pool.start(task)
+            self._start_task(task, self._handle_scan_finished, self._handle_task_error)
         else:
             self._start_scan_task(source_path=p, focus_line=1)
 
@@ -1170,10 +1240,7 @@ class AppWindow(QMainWindow):
             options=options,
             replace_rules=self.rule_set.replace_rules or None,
         )
-        task.signals.finished.connect(self._handle_layout_finished)
-        task.signals.error.connect(self._handle_task_error)
-        self._active_tasks.append(task)
-        self.thread_pool.start(task)
+        self._start_task(task, self._handle_layout_finished, self._handle_task_error)
 
     def export_txt(self) -> None:
         if self._busy:
@@ -1250,23 +1317,76 @@ class AppWindow(QMainWindow):
         self._refresh_summary_labels()
 
     def _change_selected_detection_status(self, new_status: DetectionStatus) -> None:
-        row, detection = self._get_selected_detection()
-        if detection is None:
-            return
-        if detection.status == new_status:
+        selected = self._selected_detections()
+        if not selected:
+            QMessageBox.information(
+                self,
+                "需要先选择",
+                "请先在识别结果中选中至少一条记录（按住 Ctrl/Shift 可多选）。",
+            )
             return
 
-        previous_status = detection.status
-        detection.status = new_status
-        self._update_detection_counters(detection, previous_status, new_status)
+        changed_rows: list[int] = []
+        for row, detection in selected:
+            if detection.status == new_status:
+                continue
+            previous_status = detection.status
+            detection.status = new_status
+            self._update_detection_counters(detection, previous_status, new_status)
+            changed_rows.append(row)
+
+        if not changed_rows:
+            return
+
         self.processed_document = None
-        self.detection_table_model.refresh_row(row)
+        for row in changed_rows:
+            self.detection_table_model.refresh_row(row)
         self._render_source_preview(preserve_view=True)
         self._clear_result_outline("识别状态已更新，如需查看整理后的章节和正文，请重新执行整理。")
         self._refresh_diagnostics()
         self._refresh_editor_panel()
         self._refresh_summary_labels()
-        self._select_detection_source_row(row)
+        if len(changed_rows) > 1:
+            self.statusBar().showMessage(f"已更新 {len(changed_rows)} 条识别结果的状态。")
+
+    def _start_task(self, task: QRunnable, finished_slot, error_slot) -> None:
+        """Start a cancellable background task on the pool.
+
+        Each task is tagged with the current generation token. Its finished/error
+        result is dispatched to the real slot only if the token still matches when
+        the queued signal arrives on the main thread; otherwise the task was
+        cancelled (or superseded) and its result is dropped.
+        """
+        self._task_generation += 1
+        generation = self._task_generation
+        task.signals.finished.connect(
+            lambda *args, g=generation: self._on_task_signal(g, finished_slot, args)
+        )
+        task.signals.error.connect(
+            lambda message, g=generation: self._on_task_signal(g, error_slot, (message,))
+        )
+        self._active_tasks.append(task)
+        self.thread_pool.start(task)
+
+    def _on_task_signal(self, generation: int, slot, args: tuple) -> None:
+        if generation != self._task_generation:
+            return  # the originating task was cancelled or superseded
+        slot(*args)
+
+    def _request_cancel(self) -> None:
+        """Abandon the in-flight scan / layout / AI task and free the UI.
+
+        QThreadPool tasks cannot be force-killed, so we bump the generation token
+        to invalidate the running task's pending result and reset the UI at once.
+        The worker keeps running to completion in the background, but its result
+        is discarded by _on_task_signal.
+        """
+        if not self._busy:
+            return
+        self._task_generation += 1
+        self._active_tasks.clear()
+        self._close_ai_progress()
+        self._set_busy(False, "已取消当前操作。")
 
     def _start_scan_task(
         self,
@@ -1293,10 +1413,7 @@ class AppWindow(QMainWindow):
             chapter_rules=self.rule_set.chapter_rules,
             noise_rules=self.rule_set.noise_rules,
         )
-        task.signals.finished.connect(self._handle_scan_finished)
-        task.signals.error.connect(self._handle_task_error)
-        self._active_tasks.append(task)
-        self.thread_pool.start(task)
+        self._start_task(task, self._handle_scan_finished, self._handle_task_error)
 
     def _set_busy(self, busy: bool, message: str) -> None:
         self._busy = busy
@@ -1336,6 +1453,9 @@ class AppWindow(QMainWindow):
         self.ai_detect_action.setEnabled(not busy)
         self.ai_settings_action.setEnabled(not busy)
         self.shortcut_settings_action.setEnabled(not busy)
+        self.source_search_input.setEnabled(not busy)
+        self._update_search_controls()
+        self.cancel_button.setVisible(busy)
         self.statusBar().showMessage(message)
 
     @staticmethod
@@ -1396,6 +1516,7 @@ class AppWindow(QMainWindow):
         self._ensure_detection_selection()
         self._set_busy(False, f"扫描完成：共 {len(document.lines)} 行，识别到 {len(detections)} 条结果。")
         self._refresh_editor_panel()
+        self._recompute_search_matches(jump_to_first=False)
         self._active_tasks.clear()
 
     def _handle_layout_finished(self, processed_document: ProcessedDocument) -> None:
@@ -1685,7 +1806,7 @@ class AppWindow(QMainWindow):
         self._pending_ai_replacement_samples = replacement_samples
         self._set_busy(True, f"正在调用 AI生成规则...（{sample_source} {len(selected_lines)} 条）")
         self._ai_progress = QProgressDialog("正在调用 AI生成规则…", "取消", 0, 0, self)
-        self._ai_progress.setCancelButton(None)
+        self._ai_progress.canceled.connect(self._request_cancel)
         self._ai_progress.setWindowTitle("AI生成规则")
         self._ai_progress.setWindowModality(Qt.WindowModal)
         self._ai_progress.setMinimumDuration(0)
@@ -1707,15 +1828,21 @@ class AppWindow(QMainWindow):
             ),
             replacement_samples=replacement_samples,
         )
-        task.signals.finished.connect(self._handle_ai_regex_finished)
-        task.signals.error.connect(self._handle_ai_regex_error)
-        self._active_tasks.append(task)
-        self.thread_pool.start(task)
+        self._start_task(task, self._handle_ai_regex_finished, self._handle_ai_regex_error)
 
     def _close_ai_progress(self) -> None:
         if self._ai_progress is not None:
-            self._ai_progress.close()
+            progress = self._ai_progress
+            # Clear the reference and detach the cancel handler first:
+            # QProgressDialog.closeEvent emits canceled(), which would otherwise
+            # re-enter _request_cancel on normal (non-cancelled) completion.
             self._ai_progress = None
+            try:
+                progress.canceled.disconnect(self._request_cancel)
+            except (RuntimeError, TypeError):
+                pass
+            progress.close()
+            progress.deleteLater()
 
     def _handle_ai_regex_finished(self, generated_rules: list) -> None:
         self._close_ai_progress()
@@ -1786,18 +1913,20 @@ class AppWindow(QMainWindow):
                 line_numbers.add(row.line_number)
         return sorted(line_numbers)
 
-    def _get_selected_detection(self) -> tuple[int, DetectionItem | None]:
+    def _selected_detections(self) -> list[tuple[int, DetectionItem]]:
+        """Return (source_row, detection) for every selected row, in row order."""
         selection_model = self.detection_table.selectionModel()
         if selection_model is None:
-            return -1, None
+            return []
 
-        indexes = selection_model.selectedRows()
-        if not indexes:
-            QMessageBox.information(self, "需要先选择", "请先在识别结果中选中一条记录。")
-            return -1, None
-
-        row = self.detection_filter_proxy_model.mapToSource(indexes[0]).row()
-        return row, self.detection_table_model.detection_at(row)
+        result: list[tuple[int, DetectionItem]] = []
+        for proxy_index in selection_model.selectedRows():
+            source_row = self.detection_filter_proxy_model.mapToSource(proxy_index).row()
+            detection = self.detection_table_model.detection_at(source_row)
+            if detection is not None:
+                result.append((source_row, detection))
+        result.sort(key=lambda pair: pair[0])
+        return result
 
     def _handle_selected_chapter(self, row: int) -> None:
         if row < 0:
@@ -1819,11 +1948,16 @@ class AppWindow(QMainWindow):
         if selection_model is None:
             return
 
-        indexes = selection_model.selectedRows()
-        if not indexes:
-            return
+        # Follow the current (last-touched) row so range / multi selection tracks
+        # the user's anchor instead of always jumping to the topmost selected row.
+        proxy_index = selection_model.currentIndex()
+        if not proxy_index.isValid() or not selection_model.isSelected(proxy_index):
+            selected = selection_model.selectedRows()
+            if not selected:
+                return
+            proxy_index = selected[0]
 
-        row = self.detection_filter_proxy_model.mapToSource(indexes[0]).row()
+        row = self.detection_filter_proxy_model.mapToSource(proxy_index).row()
         detection = self.detection_table_model.detection_at(row)
         if detection is None:
             return
@@ -1846,17 +1980,89 @@ class AppWindow(QMainWindow):
             return
         self._focus_line_for_edit(row.line_number, switch_to_source_preview=True)
 
-    def _focus_line_for_edit(self, line_number: int, *, switch_to_source_preview: bool) -> None:
+    def _focus_line_for_edit(
+        self,
+        line_number: int,
+        *,
+        switch_to_source_preview: bool,
+        center: bool = False,
+    ) -> None:
         max_line = max(1, len(self.document_state.lines))
         line_number = max(1, min(line_number, max_line))
 
         self.source_focus_line = line_number
         self.result_focus_source_line = line_number
         self.current_paragraph_line = line_number
-        self._render_source_preview(preserve_view=True)
+        # center=True forces a re-centered render (used by search jumps); the
+        # default preserves the current scroll position for in-place navigation.
+        self._render_source_preview(preserve_view=not center)
         self._refresh_editor_panel()
         if switch_to_source_preview:
             self.preview_tabs.setCurrentWidget(self.source_preview_tab)
+
+    # ------------------------------------------------------------------
+    # Full-text search over the source body
+    # ------------------------------------------------------------------
+    def _on_source_search_changed(self, text: str) -> None:
+        self._search_query = text.strip().lower()
+        self._recompute_search_matches(jump_to_first=True)
+
+    def _recompute_search_matches(self, *, jump_to_first: bool) -> None:
+        query = self._search_query
+        if query and self.document_state.lines:
+            matches = [
+                line_number
+                for line_number, line in enumerate(self.document_state.lines, start=1)
+                if query in line.lower()
+            ]
+        else:
+            matches = []
+
+        self._search_matches = matches
+        if not matches:
+            self._search_index = 0
+            self._update_search_controls()
+            return
+
+        if jump_to_first:
+            self._goto_search_match(0)
+        else:
+            # Document changed under an active query: keep the cursor in range
+            # without yanking the user's view to a new line.
+            self._search_index = min(self._search_index, len(matches) - 1)
+            self._update_search_controls()
+
+    def _goto_next_search_match(self) -> None:
+        if not self._search_matches:
+            return
+        self._goto_search_match((self._search_index + 1) % len(self._search_matches))
+
+    def _goto_prev_search_match(self) -> None:
+        if not self._search_matches:
+            return
+        self._goto_search_match((self._search_index - 1) % len(self._search_matches))
+
+    def _goto_search_match(self, index: int) -> None:
+        if not self._search_matches:
+            return
+        self._search_index = index % len(self._search_matches)
+        line_number = self._search_matches[self._search_index]
+        self._update_search_controls()
+        self._focus_line_for_edit(line_number, switch_to_source_preview=True, center=True)
+
+    def _update_search_controls(self) -> None:
+        has_matches = bool(self._search_matches)
+        if self._search_query and not has_matches:
+            self.source_search_count_label.setText("无匹配")
+        elif has_matches:
+            self.source_search_count_label.setText(
+                f"{self._search_index + 1} / {len(self._search_matches)}"
+            )
+        else:
+            self.source_search_count_label.setText("")
+        enabled = (not self._busy) and has_matches
+        self.source_search_prev_button.setEnabled(enabled)
+        self.source_search_next_button.setEnabled(enabled)
 
     def _rebuild_detection_caches(self) -> None:
         self.detections_by_line = defaultdict(list)
@@ -1973,9 +2179,7 @@ class AppWindow(QMainWindow):
     def _clear_result_outline(self, message: str) -> None:
         self.result_chapter_list.clear()
         self.result_outline_summary_label.setText("整理后章节：0")
-        self.result_chapter_preview.setHtml(
-            self._html_document(f"<div class='meta'>{escape(message)}</div>")
-        )
+        self._set_result_html(f"<div class='meta'>{escape(message)}</div>")
 
     def _refresh_diagnostics(self) -> None:
         if not self.document_state.lines:
@@ -2012,7 +2216,7 @@ class AppWindow(QMainWindow):
         if hasattr(self, "diagnostics_table"):
             self.diagnostics_table.setRowCount(0)
             self.diagnostics_summary_label.setText(message)
-            self.diagnostics_detail.setHtml(self._html_document(f"<div class='meta'>{escape(message)}</div>"))
+            self._set_diag_html(f"<div class='meta'>{escape(message)}</div>")
 
     def _populate_diagnostics(self) -> None:
         self.diagnostics_table.blockSignals(True)
@@ -2044,9 +2248,7 @@ class AppWindow(QMainWindow):
             self.diagnostics_table.selectRow(0)
             self._render_diagnostic_detail(self.diagnostic_items[0])
         else:
-            self.diagnostics_detail.setHtml(
-                self._html_document("<div class='meta'>未发现明显结构、重复内容或规则风险。</div>")
-            )
+            self._set_diag_html("<div class='meta'>未发现明显结构、重复内容或规则风险。</div>")
 
     def _handle_selected_diagnostic(self) -> None:
         rows = self.diagnostics_table.selectionModel().selectedRows() if self.diagnostics_table.selectionModel() else []
@@ -2079,7 +2281,7 @@ class AppWindow(QMainWindow):
             body += f"<div class='line'><strong>原文：</strong>{source_line}</div>"
         if detail:
             body += f"<div class='line'><strong>详情：</strong><br/>{detail}</div>"
-        self.diagnostics_detail.setHtml(self._html_document(body))
+        self._set_diag_html(body)
 
     def _diagnostic_summary_text(self) -> str:
         total = len(self.diagnostic_items)
@@ -2127,7 +2329,7 @@ class AppWindow(QMainWindow):
                 "<div class='meta'>前言（第一章之前的内容）</div>"
                 f"<div class='line'><span>{escape(preface_content).replace(chr(10), '<br/>')}</span></div>"
             )
-            self.result_chapter_preview.setHtml(self._html_document(body))
+            self._set_result_html(body)
             self._refresh_editor_panel()
             return
 
@@ -2177,9 +2379,7 @@ class AppWindow(QMainWindow):
         self.result_outline_summary_label.setText(f"整理后章节：{visible_count}")
         selected_row = self._ensure_visible_list_selection(self.result_chapter_list)
         if visible_count == 0:
-            self.result_chapter_preview.setHtml(
-                self._html_document("<div class='meta'>未找到匹配的整理后章节。</div>")
-            )
+            self._set_result_html("<div class='meta'>未找到匹配的整理后章节。</div>")
         elif selected_row == -1 and self.processed_document is not None:
             self._handle_selected_result_chapter(self.result_chapter_list.currentRow())
 
@@ -2221,12 +2421,6 @@ class AppWindow(QMainWindow):
             self.detection_table.selectionModel().blockSignals(True)
             self.detection_table.selectRow(0)
             self.detection_table.selectionModel().blockSignals(False)
-
-    def _select_detection_source_row(self, source_row: int) -> None:
-        source_index = self.detection_table_model.index(source_row, 0)
-        proxy_index = self.detection_filter_proxy_model.mapFromSource(source_index)
-        if proxy_index.isValid():
-            self.detection_table.selectRow(proxy_index.row())
 
     def _current_section(self) -> ChapterSection | None:
         return self.editor_service.section_for_line(self.chapter_sections, self.source_focus_line)
@@ -2572,6 +2766,7 @@ class AppWindow(QMainWindow):
         self._refresh_diagnostics()
         self._refresh_summary_labels()
         self._ensure_detection_selection()
+        self._recompute_search_matches(jump_to_first=False)
 
     def _ensure_visible_list_selection(self, list_widget: QListWidget) -> int:
         current_item = list_widget.currentItem()
@@ -2593,7 +2788,7 @@ class AppWindow(QMainWindow):
             f"整理后位置：第 {chapter.output_line_index} 行</div>"
             f"<div class='line'><span>{escape(chapter.content_text).replace(chr(10), '<br/>')}</span></div>"
         )
-        self.result_chapter_preview.setHtml(self._html_document(body))
+        self._set_result_html(body)
 
     def _render_source_preview(self, *, preserve_view: bool = False) -> None:
         preview_range, preserve_scroll, meta_text = self._resolve_source_preview_context(
@@ -2806,12 +3001,85 @@ class AppWindow(QMainWindow):
         return "pending-line"
 
     def _html_document(self, body: str) -> str:
+        # Build the stylesheet with the zoomed font sizes baked in. (Qt's rich-text
+        # CSS does not honour a later same-selector override, so the sizes must be
+        # substituted into the base rules rather than appended afterwards.)
+        scale = getattr(self, "preview_scale", 1.0)
+        css = _build_result_html_css(scale)
         return f"""
         <html>
-            <head><style>{_RESULT_HTML_CSS}</style></head>
+            <head><style>{css}</style></head>
             <body>{body}</body>
         </html>
         """
+
+    def _set_result_html(self, body: str) -> None:
+        """Render the result-chapter preview, remembering the body so a later zoom
+        change can re-render it at the new scale."""
+        self._last_result_html_body = body
+        self.result_chapter_preview.setHtml(self._html_document(body))
+
+    def _set_diag_html(self, body: str) -> None:
+        """Render the diagnostics detail pane, remembering the body for re-zoom."""
+        self._last_diag_html_body = body
+        self.diagnostics_detail.setHtml(self._html_document(body))
+
+    # ------------------------------------------------------------------
+    # Preview zoom (Ctrl+wheel over the reading panes)
+    # ------------------------------------------------------------------
+    def _capture_preview_base_font(self) -> None:
+        """Record the unscaled point size of the source preview list font."""
+        base_pt = self.source_preview_view.font().pointSizeF()
+        if base_pt <= 0:
+            base_pt = 10.0
+        self._preview_base_pt = base_pt
+
+    def _install_preview_zoom_filters(self) -> None:
+        """Route Ctrl+wheel over the reading panes to the zoom handler."""
+        for widget in (
+            self.source_preview_view,
+            self.result_chapter_preview,
+            self.diagnostics_detail,
+        ):
+            widget.viewport().installEventFilter(self)
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802 - Qt override
+        if event.type() == QEvent.Wheel and (event.modifiers() & Qt.ControlModifier):
+            delta = event.angleDelta().y()
+            if delta:
+                self._adjust_preview_scale(1 if delta > 0 else -1)
+            return True  # consume so the pane doesn't also scroll
+        return super().eventFilter(obj, event)
+
+    def _adjust_preview_scale(self, steps: int) -> None:
+        self._set_preview_scale(self.preview_scale + steps * 0.1)
+
+    def _set_preview_scale(self, scale: float) -> None:
+        # round to avoid float drift accumulating across many wheel notches
+        new_scale = round(clamp_preview_scale(scale), 2)
+        if abs(new_scale - self.preview_scale) < 1e-6:
+            return
+        self.preview_scale = new_scale
+        self._apply_preview_font()
+        self._preview_scale_save_timer.start()
+        self.statusBar().showMessage(
+            f"预览缩放：{int(round(new_scale * 100))}%（Ctrl+滚轮调整）"
+        )
+
+    def _apply_preview_font(self) -> None:
+        """Apply the current preview scale to the list font and re-render HTML panes."""
+        if self._preview_base_pt > 0:
+            font = QFont(self.source_preview_view.font())
+            font.setPointSizeF(self._preview_base_pt * self.preview_scale)
+            self.source_preview_view.setFont(font)
+            self.source_preview_view.doItemsLayout()
+            self.source_preview_view.viewport().update()
+        # result / diagnostic HTML panes: re-render the remembered body at the new scale
+        self._set_result_html(self._last_result_html_body)
+        self._set_diag_html(self._last_diag_html_body)
+
+    def _persist_preview_scale(self) -> None:
+        self.view_store.save_preview_scale(self.preview_scale)
 
     def _show_placeholder_previews(self, message: str) -> None:
         self.source_preview_range = None

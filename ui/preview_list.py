@@ -188,7 +188,10 @@ class PreviewListDelegate(QStyledItemDelegate):
         )
         body_rect = content_rect
 
-        text_font = painter.font()
+        # Use option.font (the view font) — NOT painter.font() (the viewport font,
+        # which does not track view.setFont()). This keeps paint consistent with
+        # sizeHint, so Ctrl+wheel zoom resizes the glyphs and not just the rows.
+        text_font = option.font
         badge_font = self._badge_font(text_font)
         badge_metrics = QFontMetrics(badge_font)
         badge_layout, badge_height = self._layout_badges(body_rect, row.badges, badge_metrics)
