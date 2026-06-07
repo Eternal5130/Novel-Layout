@@ -16,7 +16,7 @@
 
 ## 当前工作流
 
-1. 打开 `TXT` 或 `EPUB`
+1. 打开 `TXT` 或 `EPUB`（也可直接把文件拖入窗口）
 2. 自动扫描章节标题和疑似冗余内容
 3. 在“诊断”页查看章节结构、重复内容和规则体检结果，并按需跳转原文复核
 4. 可选：在原文中多选样例，执行“AI生成规则”，把确认后的正则保存为章节标题规则、冗余内容规则或替换规则
@@ -171,7 +171,7 @@
   - 保存当前行
   - 在下方新增一行
   - 删除当前行
-  - 撤销上一步
+  - 撤销 / 重做（支持多步往返）
 - 支持对当前章节 / 区段进行整段多行编辑：
   - 将章节标题和正文作为多行文本打开
   - 保存后整体替换原章节范围
@@ -184,6 +184,31 @@
 - 整理完成后可导出新的 `TXT`
 - 导出编码为 `UTF-8`
 - 默认导出文件名为：`原文件名_整理后.txt`
+
+### 11. 操作便捷功能
+
+- 支持把 `TXT` / `EPUB` 文件直接拖入窗口打开
+- 提供常用操作的键盘快捷键，默认绑定如下：
+
+  | 操作 | 默认快捷键 | 生效范围 |
+  | --- | --- | --- |
+  | 打开文件 | `Ctrl+O` | 全局 |
+  | 重新扫描 | `F5` | 全局 |
+  | 执行整理 | `Ctrl+R` | 全局 |
+  | 导出 TXT | `Ctrl+S` | 全局 |
+  | 规则管理 | `Ctrl+M` | 全局 |
+  | 撤销 | `Ctrl+Z` | 全局 |
+  | 重做 | `Ctrl+Y` | 全局 |
+  | 确认识别结果 | `Enter` | 识别结果表格内 |
+  | 忽略识别结果 | `Delete` | 识别结果表格内 |
+  | 重置识别结果 | `Backspace` | 识别结果表格内 |
+
+- 点击工具栏“快捷键设置”可自定义上述快捷键
+  - 在输入框内按下想要的组合键即可修改
+  - 保存时会检查是否为空或互相冲突
+  - 支持“恢复默认”一键还原
+  - 识别结果表格内的快捷键仅在该表格获得焦点时生效，避免在其他输入框打字时误触
+  - 自定义结果保存在本机 `shortcuts.json`
 
 ## 项目结构
 
@@ -205,6 +230,7 @@ Novel Layout/
 │  ├─ rule_diagnostic_service.py
 │  ├─ rule_store.py
 │  ├─ settings_store.py
+│  ├─ shortcut_store.py
 │  ├─ text_normalizer.py
 │  └─ txt_reader.py
 ├─ models/
@@ -214,7 +240,8 @@ Novel Layout/
 │  ├─ edit_operation.py
 │  ├─ processed_document.py
 │  ├─ review_item.py
-│  └─ rule_set.py
+│  ├─ rule_set.py
+│  └─ shortcut_settings.py
 ├─ ui/
 │  ├─ ai_settings_dialog.py
 │  ├─ app_window.py
@@ -222,6 +249,7 @@ Novel Layout/
 │  ├─ detection_table_model.py
 │  ├─ preview_list.py
 │  ├─ rule_manager_dialog.py
+│  ├─ shortcut_settings_dialog.py
 │  └─ tokens.py
 ├─ .venv/                  # 本地虚拟环境，按需创建
 ├─ __pycache__/            # Python 运行缓存
@@ -265,6 +293,7 @@ Novel Layout/
 - `core/rule_diagnostic_service.py`：统计章节规则、冗余规则和替换规则的命中情况，检查无效正则、重复规则、零命中、命中过宽和替换风险。
 - `core/rule_store.py`：负责规则集的默认值构建、加载和保存；打包后会将用户规则持久化到 `%APPDATA%\小说排版助手\rules.json`。
 - `core/settings_store.py`：负责 AI 设置的加载和保存；开发运行时写入仓库根目录，打包后写入 `%APPDATA%\小说排版助手\ai_settings.json`。
+- `core/shortcut_store.py`：负责自定义快捷键的加载和保存；开发运行时写入仓库根目录，打包后写入 `%APPDATA%\小说排版助手\shortcuts.json`。
 - `core/text_normalizer.py`：提供文本标准化工具，包括去除不可见字符、`NFKC` 规范化、`HTML` 实体解码、去除汉字间空格和执行替换规则。
 - `core/txt_reader.py`：读取 `TXT` 文件并按多种编码顺序尝试解码，生成统一的文档状态对象。
 
@@ -277,6 +306,7 @@ Novel Layout/
 - `models/processed_document.py`：定义整理选项、整理后章节结构和整理后文档结构，是整理流程输出的核心数据模型。
 - `models/review_item.py`：定义识别结果的数据结构，包括识别类型、处理状态、单条检测项以及命中的规则信息。
 - `models/rule_set.py`：定义章节规则、冗余规则、替换规则及其组合结构，供规则管理和扫描流程使用。
+- `models/shortcut_settings.py`：定义可自定义快捷键的数据结构和默认绑定，供快捷键设置对话框和主窗口共用。
 
 ### `ui/`
 
@@ -286,6 +316,7 @@ Novel Layout/
 - `ui/detection_table_model.py`：提供识别结果表格的数据模型、筛选代理模型和表格委托，实现类型/状态/关键字过滤、重复标题高亮和规则命中说明。
 - `ui/preview_list.py`：实现原文预览列表的数据结构、列表模型和自定义绘制委托，把每一行渲染成带状态徽标和颜色语义的卡片。
 - `ui/rule_manager_dialog.py`：实现规则管理对话框，支持章节规则、冗余规则、替换规则的新增、编辑、删除、启停和排序。
+- `ui/shortcut_settings_dialog.py`：实现快捷键设置对话框，支持按键捕获、空值与冲突检查，以及一键恢复默认。
 - `ui/tokens.py`：集中维护界面颜色和样式 token，并提供 `QColor` 辅助函数，供主窗口和自定义委托共用。
 
 ## 安装与运行

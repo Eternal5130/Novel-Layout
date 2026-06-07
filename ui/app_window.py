@@ -16,7 +16,7 @@ from PySide6.QtCore import (
     Signal,
     Slot,
 )
-from PySide6.QtGui import QAction, QGuiApplication
+from PySide6.QtGui import QAction, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -60,6 +60,7 @@ from core.ai_regex_service import AiRegexService
 from core.rule_diagnostic_service import RuleDiagnosticService
 from core.rule_store import RuleStore
 from core.settings_store import SettingsStore
+from core.shortcut_store import ShortcutStore
 from core.txt_reader import TxtReader
 from models.diagnostic_item import DiagnosticCategory, DiagnosticItem, DiagnosticSeverity
 from models.rule_set import ReplaceRule, RuleSet, ScanRule
@@ -78,6 +79,7 @@ from ui.preview_list import (
     PreviewRow,
 )
 from ui.ai_settings_dialog import AiSettingsDialog
+from ui.shortcut_settings_dialog import ShortcutSettingsDialog
 from ui.ai_regex_review_dialog import AiRegexReviewDialog
 from ui.chapter_edit_dialog import ChapterEditDialog
 from ui.rule_manager_dialog import RuleManagerDialog
@@ -441,6 +443,8 @@ class AppWindow(QMainWindow):
         self.rule_set = self.rule_store.load()
         self.settings_store = SettingsStore()
         self.ai_settings = self.settings_store.load()
+        self.shortcut_store = ShortcutStore()
+        self.shortcut_settings = self.shortcut_store.load()
         self._ai_progress: QProgressDialog | None = None
         self._pending_ai_regex_lines: list[int] = []
         self._pending_ai_rule_type = "noise"
@@ -457,6 +461,7 @@ class AppWindow(QMainWindow):
         self.noise_count = 0
         self.pending_count = 0
         self.undo_stack: list[EditOperation] = []
+        self.redo_stack: list[EditOperation] = []
         self.current_paragraph_line: int | None = None
 
         self.processed_document: ProcessedDocument | None = None
@@ -498,6 +503,84 @@ class AppWindow(QMainWindow):
         layout.addWidget(splitter, 1)
 
         self.setCentralWidget(root)
+        self.setAcceptDrops(True)
+        self._register_shortcuts()
+
+    def _register_shortcuts(self) -> None:
+        # Map each customizable action id to the QAction it drives. Toolbar
+        # actions show the shortcut hint in their tooltip via _apply_shortcuts.
+        self._shortcut_actions = {
+            "open": self.open_action,
+            "scan": self.scan_action,
+            "apply": self.apply_action,
+            "export": self.export_action,
+            "rules": self.rules_action,
+        }
+
+        # Undo / redo are window-wide so they work regardless of focus.
+        self._undo_shortcut = QShortcut(QKeySequence(), self)
+        self._undo_shortcut.activated.connect(self.undo_last_edit)
+        self._redo_shortcut = QShortcut(QKeySequence(), self)
+        self._redo_shortcut.activated.connect(self.redo_last_edit)
+
+        # Review-table shortcuts are scoped to the detection table so they don't
+        # fire while the user is typing in a text field elsewhere.
+        self._confirm_shortcut = QShortcut(QKeySequence(), self.detection_table)
+        self._confirm_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        self._confirm_shortcut.activated.connect(self.confirm_selected_detection)
+        self._ignore_shortcut = QShortcut(QKeySequence(), self.detection_table)
+        self._ignore_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        self._ignore_shortcut.activated.connect(self.ignore_selected_detection)
+        self._reset_shortcut = QShortcut(QKeySequence(), self.detection_table)
+        self._reset_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        self._reset_shortcut.activated.connect(self.reset_selected_detection)
+
+        self._apply_shortcuts()
+
+    def _apply_shortcuts(self) -> None:
+        """Push the current shortcut_settings onto every action / QShortcut."""
+        for action_id, action in self._shortcut_actions.items():
+            seq = QKeySequence(self.shortcut_settings.get(action_id))
+            action.setShortcut(seq)
+            action.setToolTip(f"{action.text()} ({seq.toString()})")
+        self._undo_shortcut.setKey(QKeySequence(self.shortcut_settings.get("undo")))
+        self._redo_shortcut.setKey(QKeySequence(self.shortcut_settings.get("redo")))
+        self._confirm_shortcut.setKey(
+            QKeySequence(self.shortcut_settings.get("confirm_detection"))
+        )
+        self._ignore_shortcut.setKey(
+            QKeySequence(self.shortcut_settings.get("ignore_detection"))
+        )
+        self._reset_shortcut.setKey(
+            QKeySequence(self.shortcut_settings.get("reset_detection"))
+        )
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802 - Qt override
+        if self._busy:
+            event.ignore()
+            return
+        mime = event.mimeData()
+        if mime is not None and mime.hasUrls():
+            for url in mime.urls():
+                if url.isLocalFile() and Path(url.toLocalFile()).suffix.lower() in (".txt", ".epub"):
+                    event.acceptProposedAction()
+                    return
+        event.ignore()
+
+    def dropEvent(self, event) -> None:  # noqa: N802 - Qt override
+        if self._busy:
+            return
+        mime = event.mimeData()
+        if mime is None or not mime.hasUrls():
+            return
+        for url in mime.urls():
+            if not url.isLocalFile():
+                continue
+            path = Path(url.toLocalFile())
+            if path.suffix.lower() in (".txt", ".epub"):
+                event.acceptProposedAction()
+                self._open_path(path)
+                return
 
     def _build_toolbar(self) -> None:
         toolbar = QToolBar("主要操作", self)
@@ -535,6 +618,11 @@ class AppWindow(QMainWindow):
         self.ai_settings_action = QAction("AI 设置", self)
         self.ai_settings_action.triggered.connect(self.show_ai_settings_dialog)
         toolbar.addAction(self.ai_settings_action)
+
+        self.shortcut_settings_action = QAction("快捷键设置", self)
+        self.shortcut_settings_action.setToolTip("自定义常用操作的快捷键")
+        self.shortcut_settings_action.triggered.connect(self.show_shortcut_settings_dialog)
+        toolbar.addAction(self.shortcut_settings_action)
 
         self.addToolBar(toolbar)
 
@@ -922,9 +1010,14 @@ class AppWindow(QMainWindow):
         self.editor_current_line_label = QLabel("当前行：未选中")
         current_line_row.addWidget(self.editor_current_line_label)
         current_line_row.addStretch(1)
-        self.undo_edit_button = QPushButton("撤销上一步")
+        self.undo_edit_button = QPushButton("撤销")
+        self.undo_edit_button.setToolTip("撤销上一步修改")
         self.undo_edit_button.clicked.connect(self.undo_last_edit)
         current_line_row.addWidget(self.undo_edit_button)
+        self.redo_edit_button = QPushButton("重做")
+        self.redo_edit_button.setToolTip("重做被撤销的修改")
+        self.redo_edit_button.clicked.connect(self.redo_last_edit)
+        current_line_row.addWidget(self.redo_edit_button)
         editor_layout.addLayout(current_line_row)
 
         self.editor_paragraph_input = QPlainTextEdit(self)
@@ -982,9 +1075,11 @@ class AppWindow(QMainWindow):
     def _init_empty_document(self) -> None:
         self.document_state = DocumentState.empty()
         self.undo_stack.clear()
+        self.redo_stack.clear()
         self.clear_ai_regex_samples(silent=True)
         self._show_placeholder_previews("请打开文件以开始")
         self._clear_diagnostics("诊断：请先打开文件并扫描。")
+        self._update_undo_redo_controls()
 
     def open_txt_file(self) -> None:
         if self._busy:
@@ -999,11 +1094,18 @@ class AppWindow(QMainWindow):
         if not file_path:
             return
 
+        self._open_path(Path(file_path))
+
+    def _open_path(self, p: Path) -> None:
+        if self._busy:
+            return
+
         self.undo_stack.clear()
+        self.redo_stack.clear()
+        self._update_undo_redo_controls()
         self.source_focus_line = 1
         self.result_focus_source_line = 1
 
-        p = Path(file_path)
         if p.suffix.lower() == ".epub":
             self._set_busy(True, "正在读取 EPUB，请稍候...")
             self._show_placeholder_previews("正在读取 EPUB，请稍候...")
@@ -1223,7 +1325,7 @@ class AppWindow(QMainWindow):
         self.result_outline_search_input.setEnabled(not busy)
         self.detection_search_input.setEnabled(not busy)
         self.editor_paragraph_input.setEnabled(not busy)
-        self.undo_edit_button.setEnabled((not busy) and bool(self.undo_stack))
+        self._update_undo_redo_controls()
         self.save_paragraph_button.setEnabled(not busy)
         self.insert_paragraph_button.setEnabled(not busy)
         self.delete_paragraph_button.setEnabled(not busy)
@@ -1233,6 +1335,7 @@ class AppWindow(QMainWindow):
         self.clear_ai_samples_button.setEnabled((not busy) and bool(self.ai_regex_samples))
         self.ai_detect_action.setEnabled(not busy)
         self.ai_settings_action.setEnabled(not busy)
+        self.shortcut_settings_action.setEnabled(not busy)
         self.statusBar().showMessage(message)
 
     @staticmethod
@@ -1324,6 +1427,24 @@ class AppWindow(QMainWindow):
             QMessageBox.warning(self, "保存失败", f"AI 设置未能保存到本地：{exc}")
             return
         self.statusBar().showMessage("AI 设置已保存。")
+
+    def show_shortcut_settings_dialog(self) -> None:
+        if self._busy:
+            return
+        dialog = ShortcutSettingsDialog(self.shortcut_settings, self)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        new_settings = dialog.result_settings()
+        if new_settings is None:
+            return
+        self.shortcut_settings = new_settings
+        self._apply_shortcuts()
+        try:
+            self.shortcut_store.save(new_settings)
+        except Exception as exc:
+            QMessageBox.warning(self, "保存失败", f"快捷键设置未能保存到本地：{exc}")
+            return
+        self.statusBar().showMessage("快捷键设置已保存。")
 
     def add_ai_regex_samples(self) -> None:
         if self._busy:
@@ -2119,7 +2240,7 @@ class AppWindow(QMainWindow):
             self.delete_paragraph_button.setEnabled(False)
             self.edit_section_button.setEnabled(False)
             self.delete_selected_button.setEnabled(False)
-            self.undo_edit_button.setEnabled((not self._busy) and bool(self.undo_stack))
+            self._update_undo_redo_controls()
             return
 
         max_line = len(self.document_state.lines)
@@ -2132,7 +2253,7 @@ class AppWindow(QMainWindow):
         self.delete_paragraph_button.setEnabled(not self._busy)
         self.edit_section_button.setEnabled(not self._busy)
         self.delete_selected_button.setEnabled(not self._busy)
-        self.undo_edit_button.setEnabled((not self._busy) and bool(self.undo_stack))
+        self._update_undo_redo_controls()
 
     def save_current_paragraph(self) -> None:
         if self.current_paragraph_line is None:
@@ -2203,15 +2324,55 @@ class AppWindow(QMainWindow):
         )
 
     def undo_last_edit(self) -> None:
+        if self._busy:
+            return
         if not self.undo_stack:
             QMessageBox.information(self, "无法撤销", "当前没有可撤销的修改。")
             return
 
         operation = self.undo_stack.pop()
+        # Snapshot the current state so it can be restored by redo.
+        self.redo_stack.append(
+            EditOperation(
+                description=operation.description,
+                document=self.document_state,
+                focus_line=self.source_focus_line,
+                detections=[replace(item) for item in self.detections],
+            )
+        )
         self.document_state = operation.document
         self.detections = operation.detections
         self.processed_document = None
         self._refresh_after_local_edit(operation.focus_line)
+        self._update_undo_redo_controls()
+
+    def redo_last_edit(self) -> None:
+        if self._busy:
+            return
+        if not self.redo_stack:
+            QMessageBox.information(self, "无法重做", "当前没有可重做的修改。")
+            return
+
+        operation = self.redo_stack.pop()
+        # Snapshot the current state back onto the undo stack.
+        self.undo_stack.append(
+            EditOperation(
+                description=operation.description,
+                document=self.document_state,
+                focus_line=self.source_focus_line,
+                detections=[replace(item) for item in self.detections],
+            )
+        )
+        self.document_state = operation.document
+        self.detections = operation.detections
+        self.processed_document = None
+        self._refresh_after_local_edit(operation.focus_line)
+        self._update_undo_redo_controls()
+
+    def _update_undo_redo_controls(self) -> None:
+        """Refresh undo/redo button enablement (text stays fixed)."""
+        self.undo_edit_button.setEnabled((not self._busy) and bool(self.undo_stack))
+        self.redo_edit_button.setEnabled((not self._busy) and bool(self.redo_stack))
 
     def edit_current_section(self) -> None:
         if self._busy:
@@ -2308,6 +2469,8 @@ class AppWindow(QMainWindow):
                 detections=[replace(item) for item in self.detections],
             )
         )
+        self.redo_stack.clear()
+        self._update_undo_redo_controls()
         self.document_state = new_document
         self.processed_document = None
         self.editor_status_label.setVisible(True)
@@ -2333,6 +2496,8 @@ class AppWindow(QMainWindow):
                 detections=[replace(item) for item in self.detections],
             )
         )
+        self.redo_stack.clear()
+        self._update_undo_redo_controls()
         self.document_state = new_document
         self._apply_incremental_detection_change(edit_kind, affected_line)
         self.processed_document = None
