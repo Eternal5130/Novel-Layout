@@ -1,26 +1,11 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
+from core.app_paths import user_data_path
 from models.shortcut_settings import DEFAULT_SHORTCUTS, ShortcutSettings
 
-
-def _shortcuts_path() -> Path:
-    """Return a writable path for shortcuts.json.
-
-    Mirrors core.settings_store / core.rule_store: when frozen by PyInstaller,
-    persist under %APPDATA%/小说排版助手/ instead of the read-only bundle dir.
-    """
-    import sys
-    if getattr(sys, "frozen", False):
-        base = Path.home() / "AppData" / "Roaming" / "小说排版助手"
-        base.mkdir(parents=True, exist_ok=True)
-        return base / "shortcuts.json"
-    return Path(__file__).resolve().parent.parent / "shortcuts.json"
-
-
-_SHORTCUTS_PATH = _shortcuts_path()
+_SHORTCUTS_PATH = user_data_path("shortcuts.json")
 
 
 class ShortcutStore:

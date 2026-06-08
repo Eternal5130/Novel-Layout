@@ -1,24 +1,11 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
+from core.app_paths import user_data_path
 from models.rule_set import ReplaceRule, RuleSet, ScanRule
 
-def _rules_path() -> Path:
-    """Return writable path for rules.json.
-
-    When frozen by PyInstaller, __file__ points inside a read-only temp dir,
-    so we persist user rules under %APPDATA%/小说排版助手/ instead.
-    """
-    import sys
-    if getattr(sys, 'frozen', False):
-        base = Path.home() / 'AppData' / 'Roaming' / '小说排版助手'
-        base.mkdir(parents=True, exist_ok=True)
-        return base / 'rules.json'
-    return Path(__file__).resolve().parent.parent / 'rules.json'
-
-_RULES_PATH = _rules_path()
+_RULES_PATH = user_data_path("rules.json")
 
 _DEFAULT_CHAPTER_RULES: list[dict] = [
     {
@@ -26,7 +13,42 @@ _DEFAULT_CHAPTER_RULES: list[dict] = [
         "pattern": r"(正文){0,1}第[零〇一二三四五六七八九十百千万a-zA-Z0-9]{1,7}[章节卷集部篇回].{0,40}",
         "enabled": True,
         "built_in": True,
-        "description": "默认规则",
+        "description": "第X章/节/卷/集/部/篇/回（含“正文”前缀）",
+    },
+    {
+        "kind": "regex",
+        "pattern": r"^(\s*)(\d+)(\s*)$",
+        "enabled": True,
+        "built_in": True,
+        "description": "纯数字行（章节编号）",
+    },
+    {
+        "kind": "regex",
+        "pattern": r"^[ 　\t]{0,4}\d{1,5}[:：,.， 、_—\-].{1,40}$",
+        "enabled": True,
+        "built_in": True,
+        "description": "数字+分隔符+标题，如 12. 深渊、3：觉醒",
+    },
+    {
+        "kind": "regex",
+        "pattern": r"^[ 　\t]{0,4}(?:(?:(?:内容|文章)?简介|文案|前言|序章|楔子|正文(?!完|结)|终章|后记|尾声|番外|[卷章][\d零一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]{1,8})[ 　]{0,4}.{0,40}|[零一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]{1,8}章?[ 、_—\-].{1,40})$",
+        "enabled": True,
+        "built_in": True,
+        "description": "关键词/卷章N/中文数字开头的标题（合并原序章楔子番外、正文+空格、卷N章N三类）",
+    },
+    {
+        "kind": "regex",
+        "pattern": r"^[ \t　]{0,4}(?:chapter|section|part|episode|no[.、]|ＰＡＲＴ)\s{0,4}\d{1,4}.{0,40}$",
+        "enabled": True,
+        "built_in": True,
+        "description": "英文章节头：Chapter/Section/Part/Episode/No. + 数字",
+    },
+    {
+        "kind": "regex",
+        "pattern": r"^[ 　\t]{0,4}[（\(][零一二两三四五六七八九十百千万]{1,10}[）\)][ 、_—\-]?\s*.{0,30}$",
+        "enabled": True,
+        "built_in": True,
+        "description": "括号标题类：（一）、(二)、（三）等",
     },
 ]
 

@@ -12,13 +12,10 @@ from PySide6.QtCore import (
     QEvent,
     QItemSelectionModel,
     QModelIndex,
-    QObject,
     QRunnable,
     QThreadPool,
     QTimer,
     Qt,
-    Signal,
-    Slot,
 )
 from PySide6.QtGui import QAction, QFont, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
@@ -27,6 +24,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QFileDialog,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
@@ -41,6 +39,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QProgressDialog,
     QPushButton,
+    QSizePolicy,
     QSplitter,
     QStatusBar,
     QTableView,
@@ -49,28 +48,21 @@ from PySide6.QtWidgets import (
     QTabWidget,
     QTextBrowser,
     QToolBar,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
 from core.chapter_dedup_service import annotate_duplicates
 from core.chapter_scan_service import ChapterScanService
-from core.chapter_structure_diagnostic_service import ChapterStructureDiagnosticService
-from core.duplicate_content_diagnostic_service import DuplicateContentDiagnosticService
 from core.editor_service import ChapterSection, EditorService
 from core.epub_reader import EpubReader
-from core.layout_processor import LayoutProcessor
 from core.noise_scan_service import NoiseScanService
-from core.ai_regex_service import AiRegexService
-from core.cancellation import OperationCancelled
-from core.rule_diagnostic_service import RuleDiagnosticService
 from core.rule_store import RuleStore
 from core.settings_store import SettingsStore
 from core.shortcut_store import ShortcutStore
-from core.txt_reader import TxtReader
 from core.view_store import ViewStore, clamp_preview_scale
 from models.diagnostic_item import DiagnosticCategory, DiagnosticItem, DiagnosticSeverity
-from models.rule_set import ReplaceRule, RuleSet, ScanRule
 from models.document_state import DocumentState
 from models.edit_operation import EditOperation
 from models.processed_document import LayoutOptions, ProcessedDocument
@@ -85,6 +77,7 @@ from ui.preview_list import (
     PreviewListView,
     PreviewRow,
 )
+from ui.tasks import AiRegexTask, DiagnosticTask, LayoutTask, ScanTask
 from ui.ai_settings_dialog import AiSettingsDialog
 from ui.shortcut_settings_dialog import ShortcutSettingsDialog
 from ui.ai_regex_review_dialog import AiRegexReviewDialog
@@ -347,228 +340,30 @@ def _build_result_html_css(scale: float = 1.0) -> str:
 """
 
 
-class ScanTaskSignals(QObject):
-    finished = Signal(object, object)
-    error = Signal(str)
-    progress = Signal(int, int)
-
-
-class ScanTask(QRunnable):
-    def __init__(
-        self,
-        *,
-        source_path: Path | None = None,
-        document: DocumentState | None = None,
-        detect_chapter: bool,
-        detect_noise: bool,
-        chapter_hints: list[DetectionItem] | None = None,
-        chapter_rules: list[ScanRule] | None = None,
-        noise_rules: list[ScanRule] | None = None,
-        cancel_event: threading.Event | None = None,
-    ) -> None:
-        super().__init__()
-        self.source_path = source_path
-        self.document = document
-        self.detect_chapter = detect_chapter
-        self.detect_noise = detect_noise
-        self.chapter_hints = chapter_hints
-        self.chapter_rules = chapter_rules
-        self.noise_rules = noise_rules
-        self.cancel_event = cancel_event
-        self.signals = ScanTaskSignals()
-
-    @Slot()
-    def run(self) -> None:
-        should_cancel = lambda: self.cancel_event is not None and self.cancel_event.is_set()
-        progress_cb = self.signals.progress.emit
-        try:
-            document = self.document
-            if self.source_path is not None:
-                document = TxtReader().read(self.source_path)
-            if document is None:
-                raise ValueError("没有可扫描的文档。")
-
-            detections: list[DetectionItem] = []
-            if self.detect_chapter:
-                detections.extend(
-                    ChapterScanService(self.chapter_rules).detect(
-                        document,
-                        hints=self.chapter_hints,
-                        progress_cb=progress_cb,
-                        should_cancel=should_cancel,
-                    )
-                )
-            if self.detect_noise:
-                detections.extend(
-                    NoiseScanService(self.noise_rules).detect(
-                        document,
-                        progress_cb=progress_cb,
-                        should_cancel=should_cancel,
-                    )
-                )
-
-            detections.sort(key=lambda item: (item.line_number, item.kind.value, item.text.lower()))
-            self.signals.finished.emit(document, detections)
-        except OperationCancelled:
-            return  # user cancelled; abandon silently
-        except Exception as exc:  # pragma: no cover - worker path
-            self.signals.error.emit(str(exc))
-
-
-class LayoutTaskSignals(QObject):
-    finished = Signal(object)
-    error = Signal(str)
-    progress = Signal(int, int)
-
-
-class LayoutTask(QRunnable):
-    def __init__(
-        self,
-        *,
-        document: DocumentState,
-        detections: list[DetectionItem],
-        options: LayoutOptions,
-        replace_rules: list | None = None,
-        cancel_event: threading.Event | None = None,
-    ) -> None:
-        super().__init__()
-        self.document = document
-        self.detections = list(detections)
-        self.options = options
-        self.replace_rules = replace_rules
-        self.cancel_event = cancel_event
-        self.signals = LayoutTaskSignals()
-
-    @Slot()
-    def run(self) -> None:
-        should_cancel = lambda: self.cancel_event is not None and self.cancel_event.is_set()
-        try:
-            processed_document = LayoutProcessor().apply(
-                document=self.document,
-                detections=self.detections,
-                options=self.options,
-                replace_rules=self.replace_rules,
-                progress_cb=self.signals.progress.emit,
-                should_cancel=should_cancel,
-            )
-            self.signals.finished.emit(processed_document)
-        except OperationCancelled:
-            return  # user cancelled; abandon silently
-        except Exception as exc:  # pragma: no cover - worker path
-            self.signals.error.emit(str(exc))
-
-
-class AiRegexTaskSignals(QObject):
-    finished = Signal(object)
-    error = Signal(str)
-
-
-class AiRegexTask(QRunnable):
-    def __init__(
-        self,
-        *,
-        document: DocumentState,
-        settings,
-        rule_type: str,
-        selected_line_numbers: list[int],
-        existing_rules: list,
-        replacement_samples: list[tuple[str, str]] | None = None,
-    ) -> None:
-        super().__init__()
-        self.document = document
-        self.settings = settings
-        self.rule_type = rule_type
-        self.selected_line_numbers = selected_line_numbers
-        self.existing_rules = existing_rules
-        self.replacement_samples = replacement_samples or []
-        self.signals = AiRegexTaskSignals()
-
-    @Slot()
-    def run(self) -> None:
-        try:
-            rules = AiRegexService(self.settings).generate_rules(
-                rule_type=self.rule_type,
-                document=self.document,
-                selected_line_numbers=self.selected_line_numbers,
-                existing_rules=self.existing_rules,
-                replacement_samples=self.replacement_samples,
-            )
-            self.signals.finished.emit(rules)
-        except Exception as exc:  # pragma: no cover - worker path
-            self.signals.error.emit(str(exc))
-
-
-class DiagnosticTaskSignals(QObject):
-    finished = Signal(object)
-    error = Signal(str)
-    cancelled = Signal()
-
-
-class DiagnosticTask(QRunnable):
-    """Compute the three diagnostic groups off the UI thread.
-
-    The diagnostics (esp. duplicate-content simhash) are O(n) heavy on large
-    documents; running them on the main thread froze the UI. Detections are
-    passed as a snapshot so concurrent status edits on the main thread don't
-    race with the analysis.
-    """
-
-    def __init__(
-        self,
-        *,
-        document: DocumentState,
-        detections: list[DetectionItem],
-        sections: list,
-        rule_set,
-        cancel_event: threading.Event | None = None,
-        record_cache: dict[str, tuple[str, str, int] | None] | None = None,
-    ) -> None:
-        super().__init__()
-        self.document = document
-        self.detections = detections
-        self.sections = sections
-        self.rule_set = rule_set
-        self.cancel_event = cancel_event
-        self.record_cache = record_cache
-        self.signals = DiagnosticTaskSignals()
-
-    @Slot()
-    def run(self) -> None:
-        should_cancel = lambda: self.cancel_event is not None and self.cancel_event.is_set()
-        try:
-            items: list[DiagnosticItem] = []
-            items.extend(
-                RuleDiagnosticService().diagnose(
-                    document=self.document,
-                    detections=self.detections,
-                    rule_set=self.rule_set,
-                )
-            )
-            if should_cancel():
-                return
-            items.extend(
-                ChapterStructureDiagnosticService().diagnose(
-                    document=self.document,
-                    detections=self.detections,
-                    sections=self.sections,
-                )
-            )
-            if should_cancel():
-                return
-            items.extend(
-                DuplicateContentDiagnosticService().diagnose(
-                    document=self.document,
-                    detections=self.detections,
-                    sections=self.sections,
-                    should_cancel=should_cancel,
-                    record_cache=self.record_cache,
-                )
-            )
-            self.signals.finished.emit(items)
-        except OperationCancelled:
-            self.signals.cancelled.emit()  # superseded; let the window drop its ref
-        except Exception as exc:  # pragma: no cover - worker path
-            self.signals.error.emit(str(exc))
+# Chapter-title handling presets. Each maps one user-facing choice to the four
+# LayoutOptions flags the processor consumes:
+# (normalize_chapter_title, force_normalize, renumber_chapters, force_prefix_numbering).
+# This collapses four interdependent checkboxes into one mutually-exclusive
+# dropdown; the flags and layout_processor are unchanged, so previously saved
+# option dicts stay compatible (mapped back to the nearest preset on load).
+_CHAPTER_FORMAT_PRESETS: list[tuple[str, str, tuple[bool, bool, bool, bool]]] = [
+    ("不处理", "保持章节标题原样，不做任何改写", (False, False, False, False)),
+    ("温和归一（中文数字→阿拉伯）",
+     "仅把“第一章”这类中文数字章号转为阿拉伯数字，不改写标题文字",
+     (True, False, False, False)),
+    ("温和归一 + 重新编号",
+     "温和归一的同时，按扫描顺序为“第N章”样式的标题重排编号",
+     (True, False, True, False)),
+    ("强制统一「第N章 标题」",
+     "把多种标题样式强行改写为统一的“第N章 标题”形式",
+     (True, True, False, False)),
+    ("强制统一 + 重新编号",
+     "强制统一格式，并按扫描顺序重新编号",
+     (True, True, True, False)),
+    ("强制前置「第X章」",
+     "在原标题前追加“第X章 ”并保留原标题；适用于无法被强制统一改写的特殊标题",
+     (False, False, True, True)),
+]
 
 
 class AppWindow(QMainWindow):
@@ -580,9 +375,6 @@ class AppWindow(QMainWindow):
 
         self.thread_pool = QThreadPool(self)
         self.editor_service = EditorService()
-        self.rule_diagnostic_service = RuleDiagnosticService()
-        self.chapter_diagnostic_service = ChapterStructureDiagnosticService()
-        self.duplicate_diagnostic_service = DuplicateContentDiagnosticService()
         self.rule_store = RuleStore()
         self.rule_set = self.rule_store.load()
         self.settings_store = SettingsStore()
@@ -657,6 +449,9 @@ class AppWindow(QMainWindow):
         self._diag_debounce_timer.setSingleShot(True)
         self._diag_debounce_timer.setInterval(400)
         self._diag_debounce_timer.timeout.connect(self._run_diagnostics_if_visible)
+
+        # Guards the 文本清洗 master<->detail checkbox sync against re-entrancy.
+        self._suppress_clean_sync = False
 
         self._build_ui()
         self._capture_preview_base_font()
@@ -807,14 +602,30 @@ class AppWindow(QMainWindow):
         self.ai_detect_action.triggered.connect(self.run_ai_regex_generation)
         toolbar.addAction(self.ai_detect_action)
 
+        # Settings actions are created but not placed directly on the toolbar;
+        # they live under a right-aligned “设置” menu so the toolbar stays
+        # focused on the core 打开→扫描→整理→导出 verbs.
         self.ai_settings_action = QAction("AI 设置", self)
         self.ai_settings_action.triggered.connect(self.show_ai_settings_dialog)
-        toolbar.addAction(self.ai_settings_action)
 
         self.shortcut_settings_action = QAction("快捷键设置", self)
         self.shortcut_settings_action.setToolTip("自定义常用操作的快捷键")
         self.shortcut_settings_action.triggered.connect(self.show_shortcut_settings_dialog)
-        toolbar.addAction(self.shortcut_settings_action)
+
+        spacer = QWidget(self)
+        spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        toolbar.addWidget(spacer)
+
+        self.settings_button = QToolButton(self)
+        self.settings_button.setText("设置")
+        self.settings_button.setToolTip("AI 设置、快捷键设置")
+        self.settings_button.setPopupMode(QToolButton.InstantPopup)
+        self.settings_button.setToolButtonStyle(Qt.ToolButtonTextOnly)
+        settings_menu = QMenu(self.settings_button)
+        settings_menu.addAction(self.ai_settings_action)
+        settings_menu.addAction(self.shortcut_settings_action)
+        self.settings_button.setMenu(settings_menu)
+        toolbar.addWidget(self.settings_button)
 
         self.addToolBar(toolbar)
 
@@ -1025,12 +836,40 @@ class AppWindow(QMainWindow):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)
 
-        from PySide6.QtWidgets import QGridLayout
-
         # --- 文本清洗 ---
+        # All five basic cleanups default on and are rarely toggled individually,
+        # so they live behind a single "标准清洗" master toggle (a tristate
+        # select-all) with the per-item switches collapsed under "高级".
         clean_group = QGroupBox("文本清洗", self)
-        clean_layout = QGridLayout(clean_group)
-        clean_layout.setContentsMargins(12, 10, 12, 8)
+        clean_outer = QVBoxLayout(clean_group)
+        clean_outer.setContentsMargins(12, 10, 12, 8)
+        clean_outer.setSpacing(6)
+
+        clean_header = QHBoxLayout()
+        clean_header.setSpacing(8)
+        self.clean_master_checkbox = QCheckBox("标准清洗（推荐）")
+        self.clean_master_checkbox.setTristate(True)
+        self.clean_master_checkbox.setToolTip(
+            "一键开关全部基础清洗：不可见字符 / 全角转半角、HTML 实体解码、汉字间空格、"
+            "合并连续空行、段首缩进。展开“高级”可单独控制每一项。"
+        )
+        self.clean_master_checkbox.clicked.connect(self._on_clean_master_clicked)
+        clean_header.addWidget(self.clean_master_checkbox)
+        clean_header.addStretch(1)
+        self.clean_advanced_toggle = QToolButton(self)
+        self.clean_advanced_toggle.setText("高级")
+        self.clean_advanced_toggle.setCheckable(True)
+        self.clean_advanced_toggle.setAutoRaise(True)
+        self.clean_advanced_toggle.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.clean_advanced_toggle.setArrowType(Qt.RightArrow)
+        self.clean_advanced_toggle.setToolTip("展开 / 收起每一项基础清洗的单独开关")
+        self.clean_advanced_toggle.toggled.connect(self._on_clean_advanced_toggled)
+        clean_header.addWidget(self.clean_advanced_toggle)
+        clean_outer.addLayout(clean_header)
+
+        self.clean_advanced_container = QWidget(self)
+        clean_layout = QGridLayout(self.clean_advanced_container)
+        clean_layout.setContentsMargins(16, 2, 0, 0)
         clean_layout.setSpacing(4)
         clean_layout.setColumnStretch(0, 1)
         clean_layout.setColumnStretch(1, 1)
@@ -1060,6 +899,12 @@ class AppWindow(QMainWindow):
         self.normalize_indent_checkbox.setToolTip("统一段首缩进为四个空格")
         clean_layout.addWidget(self.normalize_indent_checkbox, 2, 0)
 
+        for cb in self._clean_detail_checkboxes():
+            cb.toggled.connect(self._sync_clean_master_state)
+        self.clean_advanced_container.setVisible(False)
+        clean_outer.addWidget(self.clean_advanced_container)
+        self._sync_clean_master_state()
+
         layout.addWidget(clean_group)
 
         # --- 章节与排版 ---
@@ -1080,62 +925,35 @@ class AppWindow(QMainWindow):
         self.detect_ads_checkbox.setToolTip("自动识别广告、网址等冗余内容")
         options_layout.addWidget(self.detect_ads_checkbox, 0, 1)
 
-        self.normalize_chapter_title_checkbox = QCheckBox("统一章节格式")
-        self.normalize_chapter_title_checkbox.setChecked(False)
-        self.normalize_chapter_title_checkbox.setToolTip("将章节标题统一为标准格式")
-        self.normalize_chapter_title_checkbox.setWhatsThis(
-            "把中文数字章节号转换为阿拉伯数字，例如 “第一章” → “第1章”。仅做温和归一化，不改写标题文字。"
-        )
-        options_layout.addWidget(self.normalize_chapter_title_checkbox, 1, 0)
-
-        self.force_normalize_checkbox = QCheckBox("强制标准化")
-        self.force_normalize_checkbox.setChecked(False)
-        self.force_normalize_checkbox.setEnabled(False)
-        self.force_normalize_checkbox.setToolTip("强制将章节标题改写为标准格式（需先开启统一章节格式）")
-        self.force_normalize_checkbox.setWhatsThis(
-            "在“统一章节格式”基础上，进一步把多种标题样式强行改写为统一的“第N章 标题”形式。"
-        )
-        options_layout.addWidget(self.force_normalize_checkbox, 1, 1)
-        self.normalize_chapter_title_checkbox.toggled.connect(self._sync_enabled_states)
-        self.normalize_chapter_title_checkbox.toggled.connect(
-            lambda checked: self.force_normalize_checkbox.setChecked(False) if not checked else None
-        )
-
-        self.renumber_chapters_checkbox = QCheckBox("重新编号")
-        self.renumber_chapters_checkbox.setChecked(False)
-        self.renumber_chapters_checkbox.setToolTip("按顺序重新编号所有章节")
-        options_layout.addWidget(self.renumber_chapters_checkbox, 2, 0)
-
-        self.force_prefix_numbering_checkbox = QCheckBox("强制前置编号")
-        self.force_prefix_numbering_checkbox.setChecked(False)
-        self.force_prefix_numbering_checkbox.setEnabled(False)
-        self.force_prefix_numbering_checkbox.setToolTip(
-            "在章节标题前强行追加 “第X章 ”，保留原标题内容（需先开启重新编号）"
-        )
-        options_layout.addWidget(self.force_prefix_numbering_checkbox, 2, 1)
-        self.renumber_chapters_checkbox.toggled.connect(self._sync_enabled_states)
-        self.renumber_chapters_checkbox.toggled.connect(
-            lambda checked: self.force_prefix_numbering_checkbox.setChecked(False) if not checked else None
-        )
+        chapter_format_label = QLabel("章节标题：")
+        options_layout.addWidget(chapter_format_label, 1, 0)
+        self.chapter_format_combo = QComboBox()
+        self.chapter_format_combo.setToolTip("选择章节标题的统一方式（悬停每一项查看说明）")
+        for label, tip, flags in _CHAPTER_FORMAT_PRESETS:
+            self.chapter_format_combo.addItem(label, flags)
+            self.chapter_format_combo.setItemData(
+                self.chapter_format_combo.count() - 1, tip, Qt.ToolTipRole
+            )
+        options_layout.addWidget(self.chapter_format_combo, 1, 1)
 
         self.split_long_lines_checkbox = QCheckBox("拆分长段落")
         self.split_long_lines_checkbox.setChecked(False)
         self.split_long_lines_checkbox.setToolTip("将超长段落按标点拆分")
-        options_layout.addWidget(self.split_long_lines_checkbox, 3, 0)
+        options_layout.addWidget(self.split_long_lines_checkbox, 2, 0)
 
         self.auto_confirm_noise_checkbox = QCheckBox("自动确认冗余")
         self.auto_confirm_noise_checkbox.setChecked(False)
         self.auto_confirm_noise_checkbox.setToolTip("扫描后自动将识别到的冗余内容标记为已确认")
-        options_layout.addWidget(self.auto_confirm_noise_checkbox, 3, 1)
+        options_layout.addWidget(self.auto_confirm_noise_checkbox, 2, 1)
 
         convert_label = QLabel("简繁转换：")
-        options_layout.addWidget(convert_label, 4, 0)
+        options_layout.addWidget(convert_label, 3, 0)
         self.convert_chinese_combo = QComboBox()
         self.convert_chinese_combo.setToolTip("整理时对全文做简繁转换（基于 OpenCC）")
         self.convert_chinese_combo.addItem("不转换", "")
         self.convert_chinese_combo.addItem("简体 → 繁体", "s2t")
         self.convert_chinese_combo.addItem("繁体 → 简体", "t2s")
-        options_layout.addWidget(self.convert_chinese_combo, 4, 1)
+        options_layout.addWidget(self.convert_chinese_combo, 3, 1)
 
         layout.addWidget(options_group)
 
@@ -1364,45 +1182,117 @@ class AppWindow(QMainWindow):
             "normalize_indent": self.normalize_indent_checkbox,
             "detect_chapter": self.detect_chapter_checkbox,
             "detect_ads": self.detect_ads_checkbox,
-            "normalize_chapter_title": self.normalize_chapter_title_checkbox,
-            "force_normalize": self.force_normalize_checkbox,
-            "renumber_chapters": self.renumber_chapters_checkbox,
-            "force_prefix_numbering": self.force_prefix_numbering_checkbox,
             "split_long_lines": self.split_long_lines_checkbox,
             "auto_confirm_noise": self.auto_confirm_noise_checkbox,
         }
 
+    def _chapter_format_flags(self) -> tuple[bool, bool, bool, bool]:
+        """Return (normalize, force_normalize, renumber, force_prefix) for the current preset."""
+        data = self.chapter_format_combo.currentData()
+        if isinstance(data, tuple) and len(data) == 4:
+            return data
+        return (False, False, False, False)
+
+    def _find_chapter_format_index(self, flags: tuple[bool, bool, bool, bool]) -> int:
+        for i in range(self.chapter_format_combo.count()):
+            if self.chapter_format_combo.itemData(i) == flags:
+                return i
+        return -1
+
+    @staticmethod
+    def _nearest_chapter_format_flags(flags) -> tuple[bool, bool, bool, bool]:
+        """Map any legacy flag combination onto the closest available preset.
+
+        Older saved states allowed combinations the preset list intentionally
+        drops (e.g. renumber alone — a no-op in the processor — or stacking the
+        force-prefix on top of a normalize). Collapse those by priority so load
+        always lands on a real preset.
+        """
+        normalize, force_norm, renumber, force_prefix = (bool(f) for f in flags)
+        if force_prefix:
+            return (False, False, True, True)          # 强制前置「第X章」
+        if normalize and force_norm:
+            return (True, True, renumber, False)        # 强制统一 (±重新编号)
+        if normalize:
+            return (True, False, renumber, False)       # 温和归一 (±重新编号)
+        return (False, False, False, False)             # 不处理
+
+    def _set_chapter_format_flags(self, flags: tuple[bool, bool, bool, bool]) -> None:
+        idx = self._find_chapter_format_index(flags)
+        if idx < 0:
+            idx = self._find_chapter_format_index(self._nearest_chapter_format_flags(flags))
+        self.chapter_format_combo.setCurrentIndex(idx if idx >= 0 else 0)
+
     def _collect_options(self) -> dict:
         data = {key: cb.isChecked() for key, cb in self._option_checkbox_map().items()}
         data["convert_chinese"] = self.convert_chinese_combo.currentData() or ""
+        normalize, force_norm, renumber, force_prefix = self._chapter_format_flags()
+        data["normalize_chapter_title"] = normalize
+        data["force_normalize"] = force_norm
+        data["renumber_chapters"] = renumber
+        data["force_prefix_numbering"] = force_prefix
         return data
 
     def _apply_options(self, options: dict) -> None:
         if not options:
             return
         cbmap = self._option_checkbox_map()
-        # Restore parents before dependents so the toggled-driven enable state recovers
-        # and a dependent is never re-checked while its parent is off.
-        order = [
-            "strip_invisible", "decode_html", "remove_cjk_spaces",
-            "cleanup_blank_lines", "normalize_indent",
-            "detect_chapter", "detect_ads", "split_long_lines", "auto_confirm_noise",
-            "normalize_chapter_title", "renumber_chapters",
-            "force_normalize", "force_prefix_numbering",
-        ]
-        for key in order:
-            if key not in options:
-                continue
-            value = bool(options[key])
-            if key == "force_normalize" and not self.normalize_chapter_title_checkbox.isChecked():
-                value = False
-            if key == "force_prefix_numbering" and not self.renumber_chapters_checkbox.isChecked():
-                value = False
-            cbmap[key].setChecked(value)
+        for key, checkbox in cbmap.items():
+            if key in options:
+                checkbox.setChecked(bool(options[key]))
+        self._set_chapter_format_flags((
+            bool(options.get("normalize_chapter_title", False)),
+            bool(options.get("force_normalize", False)),
+            bool(options.get("renumber_chapters", False)),
+            bool(options.get("force_prefix_numbering", False)),
+        ))
         convert = options.get("convert_chinese", "")
         idx = self.convert_chinese_combo.findData(convert)
         if idx >= 0:
             self.convert_chinese_combo.setCurrentIndex(idx)
+
+    # ------------------------------------------------------------------
+    # 文本清洗 master toggle / advanced disclosure
+    # ------------------------------------------------------------------
+    def _clean_detail_checkboxes(self) -> tuple:
+        return (
+            self.strip_invisible_checkbox,
+            self.decode_html_checkbox,
+            self.remove_cjk_spaces_checkbox,
+            self.cleanup_blank_lines_checkbox,
+            self.normalize_indent_checkbox,
+        )
+
+    def _on_clean_advanced_toggled(self, checked: bool) -> None:
+        self.clean_advanced_container.setVisible(checked)
+        self.clean_advanced_toggle.setArrowType(Qt.DownArrow if checked else Qt.RightArrow)
+
+    def _on_clean_master_clicked(self, *_args) -> None:
+        # Select-all semantics: if not every detail is on, turn them all on;
+        # otherwise turn them all off. The forced details then drive the master
+        # back to a definite Checked/Unchecked state in _sync_clean_master_state.
+        boxes = self._clean_detail_checkboxes()
+        turn_on = not all(cb.isChecked() for cb in boxes)
+        self._suppress_clean_sync = True
+        for cb in boxes:
+            cb.setChecked(turn_on)
+        self._suppress_clean_sync = False
+        self._sync_clean_master_state()
+
+    def _sync_clean_master_state(self) -> None:
+        if self._suppress_clean_sync:
+            return
+        boxes = self._clean_detail_checkboxes()
+        checked = sum(1 for cb in boxes if cb.isChecked())
+        if checked == 0:
+            state = Qt.Unchecked
+        elif checked == len(boxes):
+            state = Qt.Checked
+        else:
+            state = Qt.PartiallyChecked
+        self._suppress_clean_sync = True
+        self.clean_master_checkbox.setCheckState(state)
+        self._suppress_clean_sync = False
 
     def open_txt_file(self) -> None:
         if self._busy:
@@ -1472,14 +1362,15 @@ class AppWindow(QMainWindow):
             self.statusBar().showMessage("请先打开 TXT 文件，再执行整理。")
             return
 
+        normalize_title, force_normalize, renumber, force_prefix = self._chapter_format_flags()
         options = LayoutOptions(
             collapse_blank_lines=self.cleanup_blank_lines_checkbox.isChecked(),
             normalize_indent=self.normalize_indent_checkbox.isChecked(),
             split_long_lines=self.split_long_lines_checkbox.isChecked(),
-            normalize_chapter_title=self.normalize_chapter_title_checkbox.isChecked(),
-            force_normalize=self.force_normalize_checkbox.isChecked(),
-            renumber_chapters=self.renumber_chapters_checkbox.isChecked(),
-            force_prefix_numbering=self.force_prefix_numbering_checkbox.isChecked(),
+            normalize_chapter_title=normalize_title,
+            force_normalize=force_normalize,
+            renumber_chapters=renumber,
+            force_prefix_numbering=force_prefix,
             convert_chinese=self.convert_chinese_combo.currentData() or "",
             decode_html_entities=self.decode_html_checkbox.isChecked(),
             strip_invisible_chars=self.strip_invisible_checkbox.isChecked(),
@@ -1725,6 +1616,7 @@ class AppWindow(QMainWindow):
             self.shortcut_settings_action,
         ):
             action.setEnabled(idle)
+        self.settings_button.setEnabled(idle)
 
         # Processing options: editable whenever idle (may be pre-set before opening).
         for cb in (
@@ -1735,20 +1627,13 @@ class AppWindow(QMainWindow):
             self.normalize_indent_checkbox,
             self.detect_chapter_checkbox,
             self.detect_ads_checkbox,
-            self.normalize_chapter_title_checkbox,
-            self.renumber_chapters_checkbox,
             self.split_long_lines_checkbox,
             self.auto_confirm_noise_checkbox,
         ):
             cb.setEnabled(idle)
         self.convert_chinese_combo.setEnabled(idle)
-        # Dependent sub-options also require their parent to be checked.
-        self.force_normalize_checkbox.setEnabled(
-            idle and self.normalize_chapter_title_checkbox.isChecked()
-        )
-        self.force_prefix_numbering_checkbox.setEnabled(
-            idle and self.renumber_chapters_checkbox.isChecked()
-        )
+        self.chapter_format_combo.setEnabled(idle)
+        self.clean_master_checkbox.setEnabled(idle)
 
         # Require a loaded document.
         for widget in (

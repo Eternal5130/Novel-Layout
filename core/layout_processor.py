@@ -194,20 +194,23 @@ class LayoutProcessor:
             if line_number in removed_line_numbers:
                 continue
 
+            is_chapter_line = line_number in chapter_line_numbers
             if need_normalize:
                 raw_line = normalize_line(
                     raw_line,
                     strip_invisible=options.strip_invisible_chars,
                     nfkc=options.nfkc_normalize,
                     decode_html=options.decode_html_entities,
-                    remove_cjk_spaces=options.remove_cjk_spaces,
+                    # 章节标题里的空格是结构分隔符（"第一章 章节名"），不是正文里的乱空格，
+                    # 故对标题行不做汉字间空格清理；正文行仍照常清理。
+                    remove_cjk_spaces=options.remove_cjk_spaces and not is_chapter_line,
                 )
 
             if replace_rules:
                 raw_line = apply_replace_rules(raw_line, replace_rules)
 
             stripped = raw_line.strip()
-            if line_number in chapter_line_numbers and stripped:
+            if is_chapter_line and stripped:
                 chapter_seq += 1
                 title = stripped
                 if options.normalize_chapter_title:

@@ -1,29 +1,15 @@
 from __future__ import annotations
 
 import json
-import sys
-from pathlib import Path
+
+from core.app_paths import user_data_path
 
 _MIN_SCALE = 0.6
 _MAX_SCALE = 3.0
 _DEFAULT_SCALE = 1.0
 
 
-def _view_settings_path() -> Path:
-    """Return a writable path for view_settings.json.
-
-    Mirrors core.settings_store / core.shortcut_store: when frozen by
-    PyInstaller, persist under %APPDATA%/小说排版助手/ instead of the read-only
-    bundle dir; in development, write to the repository root.
-    """
-    if getattr(sys, "frozen", False):
-        base = Path.home() / "AppData" / "Roaming" / "小说排版助手"
-        base.mkdir(parents=True, exist_ok=True)
-        return base / "view_settings.json"
-    return Path(__file__).resolve().parent.parent / "view_settings.json"
-
-
-_VIEW_SETTINGS_PATH = _view_settings_path()
+_VIEW_SETTINGS_PATH = user_data_path("view_settings.json")
 
 
 def clamp_preview_scale(scale: float) -> float:

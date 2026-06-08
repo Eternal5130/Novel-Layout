@@ -1,28 +1,13 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
+from core.app_paths import user_data_path
 from models.ai_settings import AiSettings
 
-
-def _settings_path() -> Path:
-    """Return a writable path for ai_settings.json.
-
-    Mirrors core.rule_store: when frozen by PyInstaller, persist under
-    %APPDATA%/小说排版助手/ instead of the read-only bundle dir. The AI key is
-    kept in a separate file from rules.json so rules can be shared/committed
-    without leaking credentials.
-    """
-    import sys
-    if getattr(sys, 'frozen', False):
-        base = Path.home() / 'AppData' / 'Roaming' / '小说排版助手'
-        base.mkdir(parents=True, exist_ok=True)
-        return base / 'ai_settings.json'
-    return Path(__file__).resolve().parent.parent / 'ai_settings.json'
-
-
-_SETTINGS_PATH = _settings_path()
+# The AI key is kept in a separate file from rules.json so rules can be
+# shared / committed without leaking credentials.
+_SETTINGS_PATH = user_data_path("ai_settings.json")
 
 
 class SettingsStore:
