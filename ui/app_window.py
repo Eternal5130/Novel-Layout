@@ -532,6 +532,10 @@ class AppWindow(QMainWindow):
             action.setToolTip(f"{action.text()} ({seq.toString()})")
         self._undo_shortcut.setKey(QKeySequence(self.shortcut_settings.get("undo")))
         self._redo_shortcut.setKey(QKeySequence(self.shortcut_settings.get("redo")))
+        undo_seq = QKeySequence(self.shortcut_settings.get("undo"))
+        redo_seq = QKeySequence(self.shortcut_settings.get("redo"))
+        self.undo_action.setToolTip(f"撤销上一步修改 ({undo_seq.toString()})")
+        self.redo_action.setToolTip(f"重做被撤销的修改 ({redo_seq.toString()})")
         self._confirm_shortcut.setKey(
             QKeySequence(self.shortcut_settings.get("confirm_detection"))
         )
@@ -602,6 +606,21 @@ class AppWindow(QMainWindow):
         self.ai_detect_action.triggered.connect(self.run_ai_regex_generation)
         toolbar.addAction(self.ai_detect_action)
 
+        toolbar.addSeparator()
+
+        # Undo / redo for content edits live on the toolbar; the keyboard
+        # shortcuts (window-wide QShortcuts) are wired separately in
+        # _register_shortcuts, so these actions carry no shortcut of their own.
+        self.undo_action = QAction("撤销", self)
+        self.undo_action.setToolTip("撤销上一步修改")
+        self.undo_action.triggered.connect(self.undo_last_edit)
+        toolbar.addAction(self.undo_action)
+
+        self.redo_action = QAction("重做", self)
+        self.redo_action.setToolTip("重做被撤销的修改")
+        self.redo_action.triggered.connect(self.redo_last_edit)
+        toolbar.addAction(self.redo_action)
+
         # Settings actions are created but not placed directly on the toolbar;
         # they live under a right-aligned “设置” menu so the toolbar stays
         # focused on the core 打开→扫描→整理→导出 verbs.
@@ -617,10 +636,16 @@ class AppWindow(QMainWindow):
         toolbar.addWidget(spacer)
 
         self.settings_button = QToolButton(self)
-        self.settings_button.setText("设置")
+        # The caret is baked into the label (always vertically centred with the
+        # text); the native menu-indicator is hidden because its position drifts
+        # off-centre in a text-only QToolButton across styles.
+        self.settings_button.setText("设置  ▾")
         self.settings_button.setToolTip("AI 设置、快捷键设置")
         self.settings_button.setPopupMode(QToolButton.InstantPopup)
         self.settings_button.setToolButtonStyle(Qt.ToolButtonTextOnly)
+        self.settings_button.setStyleSheet(
+            "QToolButton::menu-indicator { image: none; width: 0; }"
+        )
         settings_menu = QMenu(self.settings_button)
         settings_menu.addAction(self.ai_settings_action)
         settings_menu.addAction(self.shortcut_settings_action)
@@ -760,6 +785,17 @@ class AppWindow(QMainWindow):
         """Add a full-text search row to the top of the source preview tab."""
         search_row = QHBoxLayout()
         search_row.setSpacing(6)
+
+        # Current-line readout. The editor panel that used to host this label was
+        # removed; the line number now lives here, alongside the search box that
+        # is always visible at the top of the source tab.
+        self.source_current_line_label = QLabel("未选中", self.source_preview_tab)
+        self.source_current_line_label.setToolTip("当前选中的原文行")
+        self.source_current_line_label.setStyleSheet(
+            f"color: {tokens.TEXT_SECONDARY}; font-size: 12px;"
+        )
+        self.source_current_line_label.setMinimumWidth(64)
+        search_row.addWidget(self.source_current_line_label)
 
         self.source_search_input = QLineEdit(self.source_preview_tab)
         self.source_search_input.setPlaceholderText("在全文中查找正文…（回车跳到下一个）")
@@ -1071,67 +1107,6 @@ class AppWindow(QMainWindow):
 
         layout.addWidget(detections_group, 4)
 
-        editor_group = QGroupBox("内容修改", self)
-        editor_layout = QVBoxLayout(editor_group)
-        editor_layout.setContentsMargins(8, 12, 8, 8)
-        editor_layout.setSpacing(6)
-
-        current_line_row = QHBoxLayout()
-        self.editor_current_line_label = QLabel("当前行：未选中")
-        current_line_row.addWidget(self.editor_current_line_label)
-        current_line_row.addStretch(1)
-        self.undo_edit_button = QPushButton("撤销")
-        self.undo_edit_button.setToolTip("撤销上一步修改")
-        self.undo_edit_button.clicked.connect(self.undo_last_edit)
-        current_line_row.addWidget(self.undo_edit_button)
-        self.redo_edit_button = QPushButton("重做")
-        self.redo_edit_button.setToolTip("重做被撤销的修改")
-        self.redo_edit_button.clicked.connect(self.redo_last_edit)
-        current_line_row.addWidget(self.redo_edit_button)
-        editor_layout.addLayout(current_line_row)
-
-        self.editor_paragraph_input = QPlainTextEdit(self)
-        self.editor_paragraph_input.setPlaceholderText("这里编辑当前选中行的内容")
-        self.editor_paragraph_input.setMinimumHeight(80)
-        self.editor_paragraph_input.setMaximumHeight(80)
-        self.editor_paragraph_input.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        self.editor_paragraph_input.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        editor_layout.addWidget(self.editor_paragraph_input)
-
-        paragraph_button_row = QHBoxLayout()
-        self.save_paragraph_button = QPushButton("保存当前行")
-        self.save_paragraph_button.clicked.connect(self.save_current_paragraph)
-        paragraph_button_row.addWidget(self.save_paragraph_button)
-        editor_layout.addLayout(paragraph_button_row)
-
-        bulk_button_row = QHBoxLayout()
-        self.edit_section_button = QPushButton("整段编辑")
-        self.edit_section_button.setToolTip("把当前所在章节作为多行文本整体编辑，保存后整段替换")
-        self.edit_section_button.clicked.connect(self.edit_current_section)
-        bulk_button_row.addWidget(self.edit_section_button)
-
-        self.delete_selected_button = QPushButton("删除选中行")
-        self.delete_selected_button.setToolTip("删除原文预览中选中的多行（按住 Ctrl/Shift 可多选）")
-        self.delete_selected_button.clicked.connect(self.delete_selected_lines)
-        bulk_button_row.addWidget(self.delete_selected_button)
-
-        self.add_ai_sample_button = QPushButton("加入样例")
-        self.add_ai_sample_button.setToolTip("把原文预览中选中的多行加入 AI生成规则样例篮")
-        self.add_ai_sample_button.clicked.connect(self.add_ai_regex_samples)
-        bulk_button_row.addWidget(self.add_ai_sample_button)
-
-        self.clear_ai_samples_button = QPushButton("清空样例")
-        self.clear_ai_samples_button.setToolTip("清空 AI生成规则样例篮")
-        self.clear_ai_samples_button.clicked.connect(self.clear_ai_regex_samples)
-        bulk_button_row.addWidget(self.clear_ai_samples_button)
-        editor_layout.addLayout(bulk_button_row)
-
-        self.ai_sample_summary_label = QLabel("AI规则样例 0 条")
-        self.ai_sample_summary_label.setStyleSheet(f"color: {tokens.TEXT_SECONDARY}; font-size: 12px;")
-        editor_layout.addWidget(self.ai_sample_summary_label)
-
-        layout.addWidget(editor_group, 1)
-
         return panel
 
     def _init_empty_document(self) -> None:
@@ -1320,6 +1295,14 @@ class AppWindow(QMainWindow):
         # New document: drop the previous book's cached paragraph digests/simhashes
         # so the diagnostic cache stays bounded to the file in view.
         self._dup_record_cache.clear()
+        # Also wipe the previous book's diagnostics from view immediately: bump the
+        # generation (and cancel any in-flight run) so a late result from the old
+        # book can't repopulate the table, then clear the rows/detail outright.
+        self._diag_generation += 1
+        if self._diag_cancel_event is not None:
+            self._diag_cancel_event.set()
+        self._clear_diagnostics("诊断：打开新文件后将重新分析。")
+        self._diagnostics_stale = True
         self.source_focus_line = 1
         self.result_focus_source_line = 1
 
@@ -1652,14 +1635,8 @@ class AppWindow(QMainWindow):
             self.result_outline_search_input,
             self.detection_search_input,
             self.source_search_input,
-            self.editor_paragraph_input,
-            self.add_ai_sample_button,
-            self.save_paragraph_button,
-            self.edit_section_button,
-            self.delete_selected_button,
         ):
             widget.setEnabled(doc_ready)
-        self.clear_ai_samples_button.setEnabled(doc_ready and bool(self.ai_regex_samples))
 
         # Export requires an integration result.
         self.export_action.setEnabled(idle and has_result)
@@ -1861,23 +1838,32 @@ class AppWindow(QMainWindow):
         if index.isValid() and selection_model is not None and not selection_model.isSelected(index):
             selection_model.setCurrentIndex(index, QItemSelectionModel.ClearAndSelect)
 
+        clicked_row = self.source_preview_model.row_at(index.row()) if index.isValid() else None
+        clicked_line = clicked_row.line_number if clicked_row is not None else None
         selected_lines = self._selected_source_line_numbers()
         has_samples = bool(self.ai_regex_samples)
 
         menu = QMenu(self)
+        edit_section_action = menu.addAction("整段编辑")
+        menu.addSeparator()
         add_sample_action = menu.addAction("加入样例")
         generate_action = menu.addAction("AI生成规则")
         menu.addSeparator()
         delete_action = menu.addAction("删除选中行")
         clear_samples_action = menu.addAction("清空样例")
 
+        edit_section_action.setEnabled((not self._busy) and clicked_line is not None)
         add_sample_action.setEnabled((not self._busy) and bool(selected_lines))
         generate_action.setEnabled((not self._busy) and (bool(selected_lines) or has_samples))
         delete_action.setEnabled((not self._busy) and bool(selected_lines))
         clear_samples_action.setEnabled((not self._busy) and has_samples)
 
         chosen = menu.exec(self.source_preview_view.viewport().mapToGlobal(pos))
-        if chosen == add_sample_action:
+        if chosen == edit_section_action:
+            if clicked_line is not None:
+                self._focus_line_for_edit(clicked_line, switch_to_source_preview=False)
+            self.edit_current_section()
+        elif chosen == add_sample_action:
             self.add_ai_regex_samples()
         elif chosen == generate_action:
             self.run_ai_regex_generation()
@@ -2812,47 +2798,22 @@ class AppWindow(QMainWindow):
         return self.editor_service.section_for_line(self.chapter_sections, self.source_focus_line)
 
     def _refresh_editor_panel(self) -> None:
+        """Sync the current-line readout and undo/redo enablement.
+
+        The standalone "内容修改" panel was removed in favour of double-click /
+        right-click editing; the line number now shows in the source search bar.
+        """
+        if not getattr(self, "source_current_line_label", None):
+            return
         if not self.document_state.lines:
-            self.editor_current_line_label.setText("当前行：未选中")
-            self.editor_paragraph_input.clear()
-            self.save_paragraph_button.setEnabled(False)
-            self.edit_section_button.setEnabled(False)
-            self.delete_selected_button.setEnabled(False)
+            self.source_current_line_label.setText("未选中")
             self._update_undo_redo_controls()
             return
 
         max_line = len(self.document_state.lines)
         self.current_paragraph_line = max(1, min(self.source_focus_line, max_line))
-        self.editor_current_line_label.setText(f"当前行：第 {self.current_paragraph_line} 行")
-        self.editor_paragraph_input.setPlainText(self.document_state.lines[self.current_paragraph_line - 1])
-
-        self.save_paragraph_button.setEnabled(not self._busy)
-        self.edit_section_button.setEnabled(not self._busy)
-        self.delete_selected_button.setEnabled(not self._busy)
+        self.source_current_line_label.setText(f"第 {self.current_paragraph_line} 行")
         self._update_undo_redo_controls()
-
-    def save_current_paragraph(self) -> None:
-        if self.current_paragraph_line is None:
-            QMessageBox.information(self, "没有选中行", "请先在内容预览中点击一行，或在右侧列表中选中一行。")
-            return
-
-        new_text = self.editor_paragraph_input.toPlainText().strip()
-        if not new_text:
-            QMessageBox.information(self, "当前行为空", "当前行内容不能为空；如需删除请使用“删除选中行”。")
-            return
-
-        new_document = self.editor_service.update_line(
-            self.document_state,
-            self.current_paragraph_line,
-            new_text,
-        )
-        self._commit_document_edit(
-            description="修改当前行",
-            new_document=new_document,
-            focus_line=self.current_paragraph_line,
-            edit_kind="update",
-            affected_line=self.current_paragraph_line,
-        )
 
     def undo_last_edit(self) -> None:
         if self._busy:
@@ -2901,9 +2862,9 @@ class AppWindow(QMainWindow):
         self._update_undo_redo_controls()
 
     def _update_undo_redo_controls(self) -> None:
-        """Refresh undo/redo button enablement (text stays fixed)."""
-        self.undo_edit_button.setEnabled((not self._busy) and bool(self.undo_stack))
-        self.redo_edit_button.setEnabled((not self._busy) and bool(self.redo_stack))
+        """Refresh undo/redo toolbar-action enablement (text stays fixed)."""
+        self.undo_action.setEnabled((not self._busy) and bool(self.undo_stack))
+        self.redo_action.setEnabled((not self._busy) and bool(self.redo_stack))
 
     def edit_current_section(self) -> None:
         if self._busy:
