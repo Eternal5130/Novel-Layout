@@ -5,7 +5,17 @@
         "encoding": "UTF-8",
         "chapters": 8,
         "noise": 0,
-        "duplicate_warnings": 0
+        "duplicate_warnings": 0,
+        "chapter_lines": [
+          [1, "序章"],
+          [4, "第一章 深渊"],
+          [7, "第12章 归来"],
+          [10, "12. 觉醒"],
+          [13, "3：雨夜"],
+          [16, "Chapter 4 Reunion"],
+          [19, "Part 2 Turning Point"],
+          [22, "番外 风雪夜归人"]
+        ]
       }
     },
     "02_章节识别_误判保护.txt": {
@@ -13,7 +23,10 @@
         "encoding": "UTF-8",
         "chapters": 1,
         "noise": 0,
-        "duplicate_warnings": 0
+        "duplicate_warnings": 0,
+        "chapter_lines": [
+          [7, "前言"]
+        ]
       }
     },
     "03_重复章节标题.txt": {
@@ -21,8 +34,88 @@
         "encoding": "UTF-8",
         "chapters": 5,
         "noise": 0,
-        "duplicate_warnings": 5
+        "duplicate_warnings": 5,
+        "chapter_lines": [
+          [1, "第一章 雨夜"],
+          [4, "第1章 雨夜"],
+          [7, "第一章：雨夜"],
+          [10, "第二章 火种"],
+          [13, "第二章 火种"]
+        ]
+      },
+      "diagnostics": {
+        "title_counts": {
+          "章节编号重复：第 1 章": 1,
+          "章节编号重复：第 2 章": 1
+        }
       }
+    },
+    "04_冗余去噪_网址水印.txt": {
+      "scan": {
+        "encoding": "UTF-8",
+        "chapters": 2,
+        "noise": 3,
+        "duplicate_warnings": 0,
+        "chapter_lines": [
+          [1, "第一章 起点"],
+          [8, "第二章 重逢"]
+        ],
+        "noise_lines": [
+          [3, "更多章节请访问 https://example-pirate.site/read/12345"],
+          [5, "本书由 www.fake-mirror.net 整理发布，请勿用于商业用途。"],
+          [10, "全文阅读尽在 www.fake-mirror.net"]
+        ]
+      },
+      "layout_checks": [
+        {
+          "name": "confirm-noise-removes-watermark",
+          "confirm_noise": true,
+          "options": {},
+          "contains": [
+            "第一章 起点",
+            "第二章 重逢",
+            "她想起很多年前的那个清晨"
+          ],
+          "not_contains": [
+            "https://example-pirate.site/read/12345",
+            "www.fake-mirror.net"
+          ]
+        }
+      ]
+    },
+    "05_EPUB读取_章节目录.epub": {
+      "scan": {
+        "encoding": "UTF-8",
+        "chapters": 2,
+        "noise": 0,
+        "duplicate_warnings": 0,
+        "chapter_lines": [
+          [1, "第一章 晨雾"],
+          [4, "第二章 归途"]
+        ]
+      },
+      "diagnostics": {
+        "absent_titles": [
+          "未识别到章节结构"
+        ]
+      },
+      "layout_checks": [
+        {
+          "name": "epub-default-layout",
+          "options": {},
+          "chapter_titles": [
+            "第一章 晨雾",
+            "第二章 归途"
+          ],
+          "contains": [
+            "第一章 晨雾",
+            "第二章 归途",
+            "清晨的雾还没有散去",
+            "她终于踏上了回家的路"
+          ],
+          "line_count_min": 6
+        }
+      ]
     },
     "06_文本清洗_规范化.txt": {
       "scan": {
@@ -30,6 +123,11 @@
         "chapters": 0,
         "noise": 0,
         "duplicate_warnings": 0
+      },
+      "diagnostics": {
+        "title_counts": {
+          "未识别到章节结构": 1
+        }
       },
       "layout_checks": [
         {
@@ -120,6 +218,11 @@
         "noise": 0,
         "duplicate_warnings": 0
       },
+      "diagnostics": {
+        "title_counts": {
+          "未识别到章节结构": 1
+        }
+      },
       "layout_checks": [
         {
           "name": "convert-s2t",
@@ -129,6 +232,12 @@
           "contains": [
             "簡體:風從廢墟盡頭吹來,鐘聲落在長街上。",
             "混合:後來他說,這不是夢,只是你還沒醒。"
+          ],
+          "not_contains": [
+            "简体:风从废墟尽头吹来",
+            "钟声落在长街上",
+            "后来他说,这不是梦",
+            "只是你还没醒"
           ]
         },
         {
@@ -139,6 +248,12 @@
           "contains": [
             "简体:风从废墟尽头吹来,钟声落在长街上。",
             "混合:后来他说,这不是梦,只是你还没醒。"
+          ],
+          "not_contains": [
+            "繁體:風從廢墟盡頭吹來",
+            "鐘聲落在長街上",
+            "後來他說,這不是夢",
+            "只是你還沒醒"
           ]
         }
       ]

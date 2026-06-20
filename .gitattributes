@@ -3,3 +3,6 @@
 # Keep Windows launch helpers with CRLF line endings.
 *.bat text eol=crlf
 *.vbs text eol=crlf
+
+# EPUB samples are zip archives; never normalize line endings.
+*.epub binary

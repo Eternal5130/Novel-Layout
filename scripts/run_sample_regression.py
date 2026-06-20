@@ -12,11 +12,16 @@ if str(ROOT) not in sys.path:
 
 from core.chapter_dedup_service import annotate_duplicates
 from core.chapter_scan_service import ChapterScanService
+from core.chapter_structure_diagnostic_service import ChapterStructureDiagnosticService
+from core.duplicate_content_diagnostic_service import DuplicateContentDiagnosticService
+from core.editor_service import EditorService
 from core.epub_reader import EpubReader
 from core.layout_processor import LayoutProcessor
 from core.noise_scan_service import NoiseScanService
+from core.rule_diagnostic_service import RuleDiagnosticService
 from core.rule_store import RuleStore
 from core.txt_reader import TxtReader
+from models.diagnostic_item import DiagnosticItem
 from models.processed_document import LayoutOptions
 from models.review_item import DetectionItem, DetectionKind, DetectionStatus
 
@@ -72,6 +77,12 @@ def duplicate_warning_count(chapters: list[DetectionItem]) -> int:
     return sum(1 for item in chapters if "⚠" in item.reason)
 
 
+def detection_signature(items: list[DetectionItem]) -> list[list]:
+    """A stable [line_number, text] view used to assert *which* lines matched,
+    not just how many. Sorted by line so order never causes a false mismatch."""
+    return [[item.line_number, item.text] for item in sorted(items, key=lambda d: d.line_number)]
+
+
 def validate_scan(
     filename: str,
     expected_scan: dict,
@@ -92,6 +103,68 @@ def validate_scan(
         actual_dup = duplicate_warning_count(chapters)
         if actual_dup != expected_dup:
             issues.append(f"duplicate warnings expected {expected_dup} but got {actual_dup}")
+
+    expected_chapter_lines = expected_scan.get("chapter_lines")
+    if expected_chapter_lines is not None:
+        actual = detection_signature(chapters)
+        expected = [list(pair) for pair in expected_chapter_lines]
+        if actual != expected:
+            issues.append(f"chapter lines expected {expected} but got {actual}")
+
+    expected_noise_lines = expected_scan.get("noise_lines")
+    if expected_noise_lines is not None:
+        actual = detection_signature(noise)
+        expected = [list(pair) for pair in expected_noise_lines]
+        if actual != expected:
+            issues.append(f"noise lines expected {expected} but got {actual}")
+
+    return issues
+
+
+def validate_diagnostics(
+    expected_diagnostics: dict,
+    document,
+    chapters: list[DetectionItem],
+    noise: list[DetectionItem],
+    rule_set,
+    editor_service: EditorService,
+    structure_service: ChapterStructureDiagnosticService,
+    duplicate_service: DuplicateContentDiagnosticService,
+    rule_service: RuleDiagnosticService,
+) -> list[str]:
+    """Run the three diagnostic services over a freshly scanned sample and
+    assert how many findings carry each expected title. This is what brings
+    the ~870 lines of diagnostic logic (plus EditorService.build_sections,
+    which every diagnostic depends on) under regression."""
+    issues: list[str] = []
+    detections = clone_detections(chapters) + clone_detections(noise)
+    sections = editor_service.build_sections(document, detections)
+
+    findings: list[DiagnosticItem] = []
+    findings.extend(
+        structure_service.diagnose(document=document, detections=detections, sections=sections)
+    )
+    findings.extend(
+        duplicate_service.diagnose(document=document, detections=detections, sections=sections)
+    )
+    findings.extend(
+        rule_service.diagnose(document=document, detections=detections, rule_set=rule_set)
+    )
+
+    title_counts: dict[str, int] = {}
+    for finding in findings:
+        title_counts[finding.title] = title_counts.get(finding.title, 0) + 1
+
+    for title, expected_count in expected_diagnostics.get("title_counts", {}).items():
+        actual_count = title_counts.get(title, 0)
+        if actual_count != expected_count:
+            issues.append(
+                f"diagnostic '{title}' expected {expected_count} occurrence(s) but got {actual_count}"
+            )
+
+    for title in expected_diagnostics.get("absent_titles", []):
+        if title in title_counts:
+            issues.append(f"diagnostic '{title}' should be absent but appeared {title_counts[title]} time(s)")
 
     return issues
 
@@ -161,6 +234,10 @@ def main() -> int:
     chapter_service = ChapterScanService(rule_set.chapter_rules)
     noise_service = NoiseScanService(rule_set.noise_rules)
     processor = LayoutProcessor()
+    editor_service = EditorService()
+    structure_service = ChapterStructureDiagnosticService()
+    duplicate_service = DuplicateContentDiagnosticService()
+    rule_service = RuleDiagnosticService()
 
     total = 0
     passed = 0
@@ -192,6 +269,22 @@ def main() -> int:
                     noise=noise,
                     replace_rules=rule_set.replace_rules,
                     processor=processor,
+                )
+            )
+
+        expected_diagnostics = expected.get("diagnostics")
+        if expected_diagnostics is not None:
+            issues.extend(
+                validate_diagnostics(
+                    expected_diagnostics=expected_diagnostics,
+                    document=document,
+                    chapters=chapters,
+                    noise=noise,
+                    rule_set=rule_set,
+                    editor_service=editor_service,
+                    structure_service=structure_service,
+                    duplicate_service=duplicate_service,
+                    rule_service=rule_service,
                 )
             )
 
