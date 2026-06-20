@@ -17,6 +17,12 @@ class _CompiledScanRule:
     rule: ScanRule
 
 
+# 章节标题行的长度上限，超过即跳过，避免把正文长句误判为标题。
+# 规则正则本身已以 ^ 锚定，长度只是廉价预筛；取 100 以容纳带长副标题的
+# 网文标题（如「第123章 这是一个很长的副标题……」），同时仍能挡住整段正文。
+MAX_CHAPTER_TITLE_LENGTH = 100
+
+
 class ChapterScanService:
     def __init__(self, rules: list[ScanRule]) -> None:
         self._patterns = tuple(self._compile(rules))
@@ -73,7 +79,7 @@ class ChapterScanService:
     def detect_line(self, line_number: int, text: str) -> DetectionItem | None:
         """Scan a single line; mirrors detect() so incremental edits match a full scan."""
         stripped = text.strip()
-        if not stripped or len(stripped) > 40:
+        if not stripped or len(stripped) > MAX_CHAPTER_TITLE_LENGTH:
             return None
         for compiled in self._patterns:
             match = compiled.pattern.match(stripped)

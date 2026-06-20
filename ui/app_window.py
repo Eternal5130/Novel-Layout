@@ -1392,7 +1392,19 @@ class AppWindow(QMainWindow):
         if not save_path:
             return
 
-        Path(save_path).write_text(self.processed_document.text, encoding="utf-8")
+        try:
+            Path(save_path).write_text(self.processed_document.text, encoding="utf-8")
+        except OSError as exc:
+            # 目标只读、磁盘已满、文件被其他程序占用等都会落到这里；
+            # 与打开文件失败保持一致，弹出可滚动错误而不是让异常冒泡崩溃。
+            show_scrollable_error(
+                self,
+                "导出失败",
+                f"无法写入文件：\n{save_path}\n\n{exc}",
+            )
+            self.statusBar().showMessage("导出失败，请检查目标路径或磁盘空间。")
+            return
+
         self.statusBar().showMessage(f"已导出整理结果：{save_path}")
 
     def show_rules_dialog(self) -> None:
