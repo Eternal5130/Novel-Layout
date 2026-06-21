@@ -3,14 +3,14 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-_APP_DIR_NAME = "小说排版助手"
+_APP_DIR_NAME = "Novel Layout"
 
 
 def user_data_path(filename: str) -> Path:
     """Return a writable path for a per-user config / data file.
 
     When frozen by PyInstaller, ``__file__`` points inside a read-only temp
-    dir, so user files are persisted under ``%APPDATA%/小说排版助手/`` (created
+    dir, so user files are persisted under ``%APPDATA%/Novel Layout/`` (created
     on demand). In development, files are written to the repository root so
     config sits next to the source while iterating.
 

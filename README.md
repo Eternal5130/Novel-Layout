@@ -301,7 +301,7 @@ Novel Layout/
 
 - `core/chapter_dedup_service.py`：对章节标题做归一化比对，给重复标题追加警告信息，用于“仅重复标题”筛选和风险提示。
 - `core/ai_regex_service.py`：调用兼容 OpenAI Chat Completions 的接口，根据用户选中的冗余样例生成可复用正则规则。
-- `core/app_paths.py`：集中提供用户配置文件的可写路径（开发运行时写入仓库根目录，打包后写入 `%APPDATA%\小说排版助手\`），供 rule_store / settings_store / shortcut_store / view_store 共用。
+- `core/app_paths.py`：集中提供用户配置文件的可写路径（开发运行时写入仓库根目录，打包后写入 `%APPDATA%\Novel Layout\`），供 rule_store / settings_store / shortcut_store / view_store 共用。
 - `core/cancellation.py`：定义 `OperationCancelled` 异常，供扫描、整理和后台诊断任务在用户取消或被新任务取代时协作式中断。
 - `core/chapter_normalizer.py`：提供强制章节标题标准化逻辑，把多种标题样式尽量统一为 `第N章 标题` 的格式。
 - `core/chapter_scan_service.py`：编译章节识别规则并扫描文本，找出疑似章节标题行，同时记录命中的规则信息。
@@ -312,12 +312,12 @@ Novel Layout/
 - `core/layout_processor.py`：整理流程核心，综合检测结果和用户选项执行删除冗余、文本清洗、章节标准化、长段切分、简繁转换并输出整理结果。
 - `core/noise_scan_service.py`：编译冗余内容规则并扫描文本，识别网址、广告、水印和引流语等噪声，同时记录命中的规则信息。
 - `core/rule_diagnostic_service.py`：统计章节规则、冗余规则和替换规则的命中情况，检查无效正则、重复规则、零命中、命中过宽和替换风险。
-- `core/rule_store.py`：负责规则集的默认值构建、加载和保存；打包后会将用户规则持久化到 `%APPDATA%\小说排版助手\rules.json`。
-- `core/settings_store.py`：负责 AI 设置的加载和保存；开发运行时写入仓库根目录，打包后写入 `%APPDATA%\小说排版助手\ai_settings.json`。
-- `core/shortcut_store.py`：负责自定义快捷键的加载和保存；开发运行时写入仓库根目录，打包后写入 `%APPDATA%\小说排版助手\shortcuts.json`。
+- `core/rule_store.py`：负责规则集的默认值构建、加载和保存；打包后会将用户规则持久化到 `%APPDATA%\Novel Layout\rules.json`。
+- `core/settings_store.py`：负责 AI 设置的加载和保存；开发运行时写入仓库根目录，打包后写入 `%APPDATA%\Novel Layout\ai_settings.json`。
+- `core/shortcut_store.py`：负责自定义快捷键的加载和保存；开发运行时写入仓库根目录，打包后写入 `%APPDATA%\Novel Layout\shortcuts.json`。
 - `core/text_normalizer.py`：提供文本标准化工具，包括去除不可见字符、`NFKC` 规范化、`HTML` 实体解码、去除汉字间空格和执行替换规则。
 - `core/txt_reader.py`：读取 `TXT` 文件并按多种编码顺序尝试解码，生成统一的文档状态对象。
-- `core/view_store.py`：负责预览缩放比例、窗口大小 / 位置、主分隔条比例、整理选项、上次打开目录、对照开关等界面偏好的加载和保存；开发运行时写入仓库根目录，打包后写入 `%APPDATA%\小说排版助手\view_settings.json`。
+- `core/view_store.py`：负责预览缩放比例、窗口大小 / 位置、主分隔条比例、整理选项、上次打开目录、对照开关等界面偏好的加载和保存；开发运行时写入仓库根目录，打包后写入 `%APPDATA%\Novel Layout\view_settings.json`。
 
 ### `models/`
 
@@ -461,7 +461,7 @@ python -m PyInstaller novel_layout.spec
 规则保存位置：
 
 - 开发运行时：项目根目录下的 `rules.json`
-- PyInstaller 打包后：`%APPDATA%\小说排版助手\rules.json`
+- PyInstaller 打包后：`%APPDATA%\Novel Layout\rules.json`
 
 这意味着：
 
@@ -471,7 +471,7 @@ python -m PyInstaller novel_layout.spec
 AI 设置保存位置：
 
 - 开发运行时：项目根目录下的 `ai_settings.json`
-- PyInstaller 打包后：`%APPDATA%\小说排版助手\ai_settings.json`
+- PyInstaller 打包后：`%APPDATA%\Novel Layout\ai_settings.json`
 
 AI 设置包含：
 
