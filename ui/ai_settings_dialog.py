@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 
 from core.ai_regex_service import AiRegexError, AiRegexService
 from models.ai_settings import AiSettings
+from ui import tokens
 from ui.error_dialog import show_scrollable_error
 
 
@@ -50,7 +51,7 @@ class AiSettingsDialog(QDialog):
 
         self.url_preview_label = QLabel(self)
         self.url_preview_label.setWordWrap(True)
-        self.url_preview_label.setStyleSheet("color: #64748b; font-size: 12px;")
+        self.url_preview_label.setStyleSheet(tokens.HINT_LABEL_QSS)
         form.addRow("", self.url_preview_label)
 
         self.api_key_input = QLineEdit(settings.api_key)
@@ -88,7 +89,7 @@ class AiSettingsDialog(QDialog):
             "请确认服务方与隐私可接受；API Key 以明文保存在本机配置文件中。"
         )
         privacy.setWordWrap(True)
-        privacy.setStyleSheet("color: #b45309; font-size: 12px;")
+        privacy.setStyleSheet(f"color: {tokens.WARN_TEXT}; font-size: 12px;")
         layout.addWidget(privacy)
 
         button_row = QHBoxLayout()

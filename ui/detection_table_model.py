@@ -2,11 +2,12 @@ from __future__ import annotations
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSortFilterProxyModel, Qt
 from PySide6.QtGui import QColor
-from PySide6.QtWidgets import QStyledItemDelegate, QStyleOptionViewItem, QApplication
+from PySide6.QtWidgets import QStyledItemDelegate, QStyleOptionViewItem
 
 from models.review_item import DetectionItem
+from ui import tokens
 
-_WARN_BG = QColor("#fff3cd")
+_WARN_BG = QColor(tokens.WARN_BG)
 
 
 class DetectionTableModel(QAbstractTableModel):

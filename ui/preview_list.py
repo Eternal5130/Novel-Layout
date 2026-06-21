@@ -30,10 +30,27 @@ class PreviewListModel(QAbstractListModel):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._rows: list[PreviewRow] = []
+        # line_number / source_line_number -> row index, so focus-jumps are O(1)
+        # instead of scanning every row on each preview render.
+        self._row_by_line_number: dict[int, int] = {}
+        self._row_by_source_line_number: dict[int, int] = {}
 
     def set_rows(self, rows: list[PreviewRow]) -> None:
         self.beginResetModel()
         self._rows = list(rows)
+        self._row_by_line_number = {}
+        self._row_by_source_line_number = {}
+        for row_index, row in enumerate(self._rows):
+            if (
+                row.line_number is not None
+                and row.line_number not in self._row_by_line_number
+            ):
+                self._row_by_line_number[row.line_number] = row_index
+            if (
+                row.source_line_number is not None
+                and row.source_line_number not in self._row_by_source_line_number
+            ):
+                self._row_by_source_line_number[row.source_line_number] = row_index
         self.endResetModel()
 
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
@@ -62,18 +79,18 @@ class PreviewListModel(QAbstractListModel):
     def index_for_line_number(self, line_number: int | None) -> QModelIndex:
         if line_number is None:
             return QModelIndex()
-        for row_index, row in enumerate(self._rows):
-            if row.line_number == line_number:
-                return self.index(row_index, 0)
-        return QModelIndex()
+        row_index = self._row_by_line_number.get(line_number)
+        if row_index is None:
+            return QModelIndex()
+        return self.index(row_index, 0)
 
     def index_for_source_line_number(self, line_number: int | None) -> QModelIndex:
         if line_number is None:
             return QModelIndex()
-        for row_index, row in enumerate(self._rows):
-            if row.source_line_number == line_number:
-                return self.index(row_index, 0)
-        return QModelIndex()
+        row_index = self._row_by_source_line_number.get(line_number)
+        if row_index is None:
+            return QModelIndex()
+        return self.index(row_index, 0)
 
 
 class PreviewListView(QListView):

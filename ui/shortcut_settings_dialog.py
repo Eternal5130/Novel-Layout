@@ -17,6 +17,8 @@ from models.shortcut_settings import (
     SHORTCUT_DEFS,
     ShortcutSettings,
 )
+from ui import tokens
+from ui import tokens
 
 
 class ShortcutSettingsDialog(QDialog):
@@ -36,7 +38,7 @@ class ShortcutSettingsDialog(QDialog):
             "点击对应输入框后按下想要的组合键即可修改。识别表格内的快捷键仅在选中识别结果列表时生效。"
         )
         hint.setWordWrap(True)
-        hint.setStyleSheet("color: #64748b; font-size: 12px;")
+        hint.setStyleSheet(tokens.HINT_LABEL_QSS)
         layout.addWidget(hint)
 
         form = QFormLayout()

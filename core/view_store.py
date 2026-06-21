@@ -87,6 +87,16 @@ class ViewStore:
         self._data["main_splitter_sizes"] = [int(v) for v in sizes]
         self._save()
 
+    def get_outline_splitter_sizes(self) -> list[int] | None:
+        value = self._data.get("outline_splitter_sizes")
+        if isinstance(value, list) and value and all(isinstance(v, int) for v in value):
+            return value
+        return None
+
+    def set_outline_splitter_sizes(self, sizes: list[int]) -> None:
+        self._data["outline_splitter_sizes"] = [int(v) for v in sizes]
+        self._save()
+
     # --- processing options --------------------------------------------
     def get_options(self) -> dict | None:
         value = self._data.get("options")

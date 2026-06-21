@@ -117,19 +117,7 @@ _PREVIEW_LIST_STYLE = f"""
         padding: 0;
         margin: 0;
     }}
-    QScrollBar:vertical {{
-        width: 6px;
-        background: transparent;
-        margin: 4px 0;
-    }}
-    QScrollBar::handle:vertical {{
-        background: {tokens.BORDER_MID};
-        border-radius: 3px;
-        min-height: 24px;
-    }}
-    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
-        height: 0;
-    }}
+    {tokens.SCROLLBAR_VERTICAL_QSS}
 """
 
 _FILTER_COMBO_STYLE = f"""
@@ -157,59 +145,10 @@ _FILTER_COMBO_STYLE = f"""
     }}
 """
 
-_DETECTION_TABLE_STYLE = f"""
-    QTableView {{
-        background: {tokens.BG_WHITE};
-        alternate-background-color: {tokens.BG_ALT_ROW};
-        color: {tokens.TEXT_PRIMARY};
-        border: 1px solid {tokens.BORDER_LIGHT};
-        border-radius: 8px;
-        gridline-color: transparent;
-        selection-background-color: {tokens.BG_SELECTED};
-        selection-color: {tokens.TEXT_PRIMARY};
-        outline: none;
-    }}
-    QTableView::item {{
-        padding: 5px 10px;
-        border: none;
-        border-bottom: 1px solid {tokens.BORDER_MID};
-    }}
-    QTableView::item:hover {{
-        background: {tokens.BG_HOVER};
-        color: {tokens.TEXT_PRIMARY};
-    }}
-    QTableView::item:selected {{
-        background: {tokens.BG_SELECTED};
-        color: {tokens.TEXT_PRIMARY};
-    }}
-    QTableView::item:selected:hover {{
-        background: {tokens.BG_SELECTED_HOVER};
-        color: {tokens.TEXT_PRIMARY};
-    }}
-    QHeaderView::section {{
-        background: {tokens.BG_SURFACE};
-        color: {tokens.TEXT_SECONDARY};
-        border: none;
-        border-bottom: 2px solid {tokens.BORDER_LIGHT};
-        padding: 7px 10px;
-        font-weight: 700;
-        font-size: 12px;
-        letter-spacing: 0.3px;
-    }}
-    QScrollBar:vertical {{
-        width: 6px;
-        background: transparent;
-        margin: 4px 0;
-    }}
-    QScrollBar::handle:vertical {{
-        background: {tokens.BORDER_MID};
-        border-radius: 3px;
-        min-height: 24px;
-    }}
-    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
-        height: 0;
-    }}
-"""
+_DETECTION_TABLE_STYLE = (
+    tokens.table_qss("QTableView", header_qss=tokens.DETECTION_HEADER_QSS)
+    + tokens.SCROLLBAR_VERTICAL_QSS
+)
 
 def _build_result_html_css(scale: float = 1.0) -> str:
     body_pt = round(14 * scale)
@@ -220,7 +159,7 @@ def _build_result_html_css(scale: float = 1.0) -> str:
     body {{
         font-family: 'Segoe UI', 'Microsoft YaHei UI', sans-serif;
         background: {tokens.BG_SURFACE};
-        color: #1e293b;
+        color: {tokens.TEXT_BODY};
         padding: 12px 14px;
         margin: 0;
         font-size: {body_pt}px;
@@ -317,13 +256,13 @@ def _build_result_html_css(scale: float = 1.0) -> str:
         white-space: pre-wrap;
     }}
     .diff-add {{
-        background: #e7f7ec;
-        border-left: 4px solid #2ea043;
+        background: {tokens.DIFF_ADD_BG};
+        border-left: 4px solid {tokens.DIFF_ADD_ACCENT};
     }}
     .diff-del {{
-        background: #fdecec;
-        border-left: 4px solid #d1242f;
-        color: #82071e;
+        background: {tokens.DIFF_DEL_BG};
+        border-left: 4px solid {tokens.DIFF_DEL_ACCENT};
+        color: {tokens.DIFF_DEL_FG};
     }}
     .diff-ctx {{
         background: {tokens.BG_WHITE};
@@ -393,6 +332,14 @@ class AppWindow(QMainWindow):
         self._preview_scale_save_timer.setSingleShot(True)
         self._preview_scale_save_timer.setInterval(500)
         self._preview_scale_save_timer.timeout.connect(self._persist_preview_scale)
+        # Re-rendering the result/diagnostic HTML rebuilds the full CSS and re-parses
+        # the whole body via setHtml, which is heavy for a long chapter. During a
+        # Ctrl+wheel zoom each notch only needs the list font to update instantly;
+        # the HTML panes are debounced so a burst of notches re-renders once.
+        self._preview_html_rerender_timer = QTimer(self)
+        self._preview_html_rerender_timer.setSingleShot(True)
+        self._preview_html_rerender_timer.setInterval(120)
+        self._preview_html_rerender_timer.timeout.connect(self._rerender_scaled_html)
         self._ai_progress: QProgressDialog | None = None
         self._pending_ai_regex_lines: list[int] = []
         self._pending_ai_rule_type = "noise"
@@ -421,6 +368,18 @@ class AppWindow(QMainWindow):
         self._search_query = ""
         self._search_matches: list[int] = []
         self._search_index = 0
+        # Lowercased copy of the document body, rebuilt once per load/edit, so the
+        # per-keystroke search scan does not call str.lower() on every line.
+        self._search_lower_lines: list[str] = []
+        # Identity of the lines list the cache above was built from; a mismatch
+        # (new document, edit, undo/redo) triggers a rebuild on next search.
+        self._search_lower_source: list[str] | None = None
+        # Debounce typing in the search box: a full-text scan + preview re-render on
+        # every keystroke janks on large documents, so collapse rapid input.
+        self._search_debounce_timer = QTimer(self)
+        self._search_debounce_timer.setSingleShot(True)
+        self._search_debounce_timer.setInterval(200)
+        self._search_debounce_timer.timeout.connect(self._run_pending_search)
         self._busy = False
         self._active_tasks: list[QRunnable] = []
         # Monotonic token identifying the in-flight cancellable task. Cancelling
@@ -732,7 +691,7 @@ class AppWindow(QMainWindow):
 
         self.result_chapter_list = QListWidget(self.result_outline_tab)
         self.result_chapter_list.currentRowChanged.connect(self._handle_selected_result_chapter)
-        self.result_chapter_list.setFixedWidth(220)
+        self.result_chapter_list.setMinimumWidth(160)
         self.result_chapter_list.setTextElideMode(Qt.ElideRight)
         self.result_chapter_list.setStyleSheet("""
             QListWidget::item {
@@ -744,7 +703,10 @@ class AppWindow(QMainWindow):
 
         self.result_chapter_preview = QTextBrowser(self.result_outline_tab)
         outline_splitter.addWidget(self.result_chapter_preview)
+        outline_splitter.setStretchFactor(0, 0)
+        outline_splitter.setStretchFactor(1, 1)
         outline_splitter.setSizes([260, 520])
+        self.outline_splitter = outline_splitter
         outline_layout.addWidget(outline_splitter)
 
         self.diagnostics_tab = self._build_diagnostics_tab()
@@ -791,9 +753,7 @@ class AppWindow(QMainWindow):
         # is always visible at the top of the source tab.
         self.source_current_line_label = QLabel("未选中", self.source_preview_tab)
         self.source_current_line_label.setToolTip("当前选中的原文行")
-        self.source_current_line_label.setStyleSheet(
-            f"color: {tokens.TEXT_SECONDARY}; font-size: 12px;"
-        )
+        self.source_current_line_label.setStyleSheet(tokens.HINT_LABEL_QSS)
         self.source_current_line_label.setMinimumWidth(64)
         search_row.addWidget(self.source_current_line_label)
 
@@ -805,9 +765,7 @@ class AppWindow(QMainWindow):
         search_row.addWidget(self.source_search_input, 1)
 
         self.source_search_count_label = QLabel("", self.source_preview_tab)
-        self.source_search_count_label.setStyleSheet(
-            f"color: {tokens.TEXT_SECONDARY}; font-size: 12px;"
-        )
+        self.source_search_count_label.setStyleSheet(tokens.HINT_LABEL_QSS)
         self.source_search_count_label.setMinimumWidth(64)
         self.source_search_count_label.setAlignment(Qt.AlignCenter)
         search_row.addWidget(self.source_search_count_label)
@@ -1132,12 +1090,16 @@ class AppWindow(QMainWindow):
         sizes = self.view_store.get_main_splitter_sizes()
         if sizes and len(sizes) == self.main_splitter.count():
             self.main_splitter.setSizes(sizes)
+        outline_sizes = self.view_store.get_outline_splitter_sizes()
+        if outline_sizes and len(outline_sizes) == self.outline_splitter.count():
+            self.outline_splitter.setSizes(outline_sizes)
 
     def _persist_ui_state(self) -> None:
         try:
             geometry_b64 = bytes(self.saveGeometry().toBase64()).decode("ascii")
             self.view_store.set_window_geometry(geometry_b64)
             self.view_store.set_main_splitter_sizes(self.main_splitter.sizes())
+            self.view_store.set_outline_splitter_sizes(self.outline_splitter.sizes())
             self.view_store.set_options(self._collect_options())
             self.view_store.set_diff_view(self.diff_checkbox.isChecked())
             self.view_store.save_preview_scale(self.preview_scale)
@@ -1930,7 +1892,7 @@ class AppWindow(QMainWindow):
 
         replace_hint = QLabel("行内广告或水印请把“原文本”改成要处理的片段；删除片段时“替换后”留空。", dialog)
         replace_hint.setWordWrap(True)
-        replace_hint.setStyleSheet(f"color: {tokens.TEXT_SECONDARY}; font-size: 12px;")
+        replace_hint.setStyleSheet(tokens.HINT_LABEL_QSS)
         replace_hint.setVisible(False)
         layout.addWidget(replace_hint)
 
@@ -2224,15 +2186,35 @@ class AppWindow(QMainWindow):
     # ------------------------------------------------------------------
     def _on_source_search_changed(self, text: str) -> None:
         self._search_query = text.strip().lower()
+        # Debounce: defer the scan + jump so rapid typing doesn't trigger a
+        # full-text sweep and preview re-render on every keystroke. Clearing the
+        # box should feel instant, so run it immediately and cancel any pending run.
+        if not self._search_query:
+            self._search_debounce_timer.stop()
+            self._recompute_search_matches(jump_to_first=True)
+        else:
+            self._search_debounce_timer.start()
+
+    def _run_pending_search(self) -> None:
         self._recompute_search_matches(jump_to_first=True)
 
+    def _ensure_search_cache(self) -> None:
+        # Rebuild the lowercased line cache only when the document body object
+        # itself changed (load / edit / undo / redo all replace document_state),
+        # so repeated searches over an unchanged document reuse the cache.
+        lines = self.document_state.lines
+        if lines is not self._search_lower_source:
+            self._search_lower_source = lines
+            self._search_lower_lines = [line.lower() for line in lines]
+
     def _recompute_search_matches(self, *, jump_to_first: bool) -> None:
+        self._ensure_search_cache()
         query = self._search_query
-        if query and self.document_state.lines:
+        if query and self._search_lower_lines:
             matches = [
                 line_number
-                for line_number, line in enumerate(self.document_state.lines, start=1)
-                if query in line.lower()
+                for line_number, line in enumerate(self._search_lower_lines, start=1)
+                if query in line
             ]
         else:
             matches = []
@@ -2252,6 +2234,12 @@ class AppWindow(QMainWindow):
             self._update_search_controls()
 
     def _goto_next_search_match(self) -> None:
+        # Enter may arrive before the debounce timer fires; flush the pending
+        # query first so we navigate the matches for what's actually typed.
+        if self._search_debounce_timer.isActive():
+            self._search_debounce_timer.stop()
+            self._recompute_search_matches(jump_to_first=True)
+            return
         if not self._search_matches:
             return
         self._goto_search_match((self._search_index + 1) % len(self._search_matches))
@@ -2512,10 +2500,10 @@ class AppWindow(QMainWindow):
 
     def _populate_diagnostics(self) -> None:
         self.diagnostics_table.blockSignals(True)
-        self.diagnostics_table.setRowCount(0)
+        # Pre-size the table once instead of growing it row-by-row with insertRow
+        # (each insert reindexes the remaining rows, which is O(n^2) over a run).
+        self.diagnostics_table.setRowCount(len(self.diagnostic_items))
         for row, item in enumerate(self.diagnostic_items):
-            self.diagnostics_table.insertRow(row)
-
             severity_item = QTableWidgetItem(item.severity.label)
             severity_item.setTextAlignment(Qt.AlignCenter)
             severity_item.setData(Qt.UserRole, row)
@@ -3401,14 +3389,19 @@ class AppWindow(QMainWindow):
         if abs(new_scale - self.preview_scale) < 1e-6:
             return
         self.preview_scale = new_scale
-        self._apply_preview_font()
+        self._apply_preview_font(defer_html=True)
         self._preview_scale_save_timer.start()
         self.statusBar().showMessage(
             f"预览缩放：{int(round(new_scale * 100))}%（Ctrl+滚轮调整）"
         )
 
-    def _apply_preview_font(self) -> None:
-        """Apply the current preview scale to the list font and re-render HTML panes."""
+    def _apply_preview_font(self, *, defer_html: bool = False) -> None:
+        """Apply the current preview scale to the list font and re-render HTML panes.
+
+        The list font (cheap) always updates immediately for responsive zoom
+        feedback. When ``defer_html`` is set (Ctrl+wheel zoom), the expensive
+        HTML re-render is debounced so a burst of wheel notches rebuilds once.
+        """
         if self._preview_base_pt > 0:
             font = QFont(self.source_preview_view.font())
             font.setPointSizeF(self._preview_base_pt * self.preview_scale)
@@ -3416,6 +3409,13 @@ class AppWindow(QMainWindow):
             self.source_preview_view.doItemsLayout()
             self.source_preview_view.viewport().update()
         # result / diagnostic HTML panes: re-render the remembered body at the new scale
+        if defer_html:
+            self._preview_html_rerender_timer.start()
+        else:
+            self._rerender_scaled_html()
+
+    def _rerender_scaled_html(self) -> None:
+        """Re-render the result/diagnostic HTML panes at the current preview scale."""
         self._set_result_html(self._last_result_html_body)
         self._set_diag_html(self._last_diag_html_body)
 

@@ -9,6 +9,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from ui import tokens
+
 
 class ChapterEditDialog(QDialog):
     """Edit a whole chapter/section as free multi-line text.
@@ -36,7 +38,7 @@ class ChapterEditDialog(QDialog):
             "可自由增删行、合并段落。"
         )
         hint.setWordWrap(True)
-        hint.setStyleSheet("color: #64748b; font-size: 12px;")
+        hint.setStyleSheet(tokens.HINT_LABEL_QSS)
         layout.addWidget(hint)
 
         self.editor = QPlainTextEdit(self)

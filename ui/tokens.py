@@ -26,8 +26,13 @@ BORDER_HOVER = "#94a3b8"
 # ---------------------------------------------------------------------------
 TEXT_PRIMARY = "#0f172a"
 TEXT_SECONDARY = "#475569"
-TEXT_MUTED = "#888"
+# Muted text used for small glyphs (HTML line numbers, diff prefixes). Kept at
+# #6b7280 (~4.8:1 on the light surfaces) so it clears WCAG AA for normal text;
+# the previous #888 was only ~3.5:1.
+TEXT_MUTED = "#6b7280"
 TEXT_LINE_NUMBER = "#64748b"
+# Body copy inside the result/diagnostic HTML panes.
+TEXT_HTML_BODY = "#1e293b"
 
 # ---------------------------------------------------------------------------
 # Semantic accent colors
@@ -91,8 +96,124 @@ LINE_ACTIVE_EDIT_BORDER = "#0f766e"
 LINE_ACTIVE_EDIT_ACCENT = ACCENT_TEAL
 
 # ---------------------------------------------------------------------------
+# Diff rows (result HTML preview)
+# ---------------------------------------------------------------------------
+DIFF_ADD_BG = "#e7f7ec"
+DIFF_ADD_ACCENT = "#2ea043"
+DIFF_DEL_BG = "#fdecec"
+DIFF_DEL_ACCENT = "#d1242f"
+DIFF_DEL_FG = "#82071e"
+
+# ---------------------------------------------------------------------------
+# Status / feedback colors
+# ---------------------------------------------------------------------------
+# Body text inside the result/diagnostic HTML preview.
+TEXT_BODY = "#1e293b"
+# Warning row background (detection table) and warning hint text.
+WARN_BG = "#fff3cd"
+WARN_TEXT = "#b45309"
+# Error / invalid-input feedback (rule preview, validation).
+ERROR = DIFF_DEL_ACCENT
+
+# ---------------------------------------------------------------------------
 # QColor helpers for QPainter-based rendering
 # ---------------------------------------------------------------------------
 def qc(hex_color: str) -> QColor:
     """Return a QColor for a hex string token."""
     return QColor(hex_color)
+
+
+# ---------------------------------------------------------------------------
+# Shared QSS snippets
+#
+# These compose into the larger stylesheets in app_window / rule_manager so a
+# visual tweak (e.g. scrollbar width, table row padding) lives in one place
+# instead of being copy-pasted across modules.
+# ---------------------------------------------------------------------------
+
+# Thin, chromeless vertical scrollbar used by the preview list and tables.
+SCROLLBAR_VERTICAL_QSS = f"""
+    QScrollBar:vertical {{
+        width: 6px;
+        background: transparent;
+        margin: 4px 0;
+    }}
+    QScrollBar::handle:vertical {{
+        background: {BORDER_MID};
+        border-radius: 3px;
+        min-height: 24px;
+    }}
+    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+        height: 0;
+    }}
+"""
+
+
+def table_qss(selector: str, header_qss: str) -> str:
+    """Build the shared table stylesheet for ``selector`` (QTableView / QTableWidget).
+
+    The detection table (model/view) and the rule-manager table (item-based)
+    want the same body/row/selection look but differ only in their header block,
+    so the caller passes the matching ``QHeaderView::section`` snippet.
+    """
+    return f"""
+    {selector} {{
+        background: {BG_WHITE};
+        alternate-background-color: {BG_ALT_ROW};
+        color: {TEXT_PRIMARY};
+        border: 1px solid {BORDER_LIGHT};
+        border-radius: 8px;
+        gridline-color: transparent;
+        selection-background-color: {BG_SELECTED};
+        selection-color: {TEXT_PRIMARY};
+        outline: none;
+    }}
+    {selector}::item {{
+        padding: 5px 10px;
+        border: none;
+        border-bottom: 1px solid {BORDER_MID};
+    }}
+    {selector}::item:hover {{
+        background: {BG_HOVER};
+        color: {TEXT_PRIMARY};
+    }}
+    {selector}::item:selected {{
+        background: {BG_SELECTED};
+        color: {TEXT_PRIMARY};
+    }}
+    {selector}::item:selected:hover {{
+        background: {BG_SELECTED_HOVER};
+        color: {TEXT_PRIMARY};
+    }}
+    {header_qss}
+"""
+
+
+# Header block for the detection table (heavier 2px underline, uppercase-ish spacing).
+DETECTION_HEADER_QSS = f"""
+    QHeaderView::section {{
+        background: {BG_SURFACE};
+        color: {TEXT_SECONDARY};
+        border: none;
+        border-bottom: 2px solid {BORDER_LIGHT};
+        padding: 7px 10px;
+        font-weight: 700;
+        font-size: 12px;
+        letter-spacing: 0.3px;
+    }}
+"""
+
+# Header block for the rule-manager table (lighter 1px underline).
+RULE_TABLE_HEADER_QSS = f"""
+    QHeaderView::section {{
+        background: {BG_ALT_ROW};
+        color: {TEXT_SECONDARY};
+        border: none;
+        border-bottom: 1px solid {BORDER_LIGHT};
+        padding: 5px 10px;
+        font-weight: bold;
+    }}
+"""
+
+# Muted 12px caption/hint label, reused by toolbar readouts and dialog hints.
+HINT_LABEL_QSS = f"color: {TEXT_SECONDARY}; font-size: 12px;"

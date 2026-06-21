@@ -30,7 +30,7 @@ _PREVIEW_LIMIT = 50
 # Mirrors ChapterScanService.detect_line: chapter titles are only matched on
 # lines whose stripped length is within this bound.
 _CHAPTER_MAX_LEN = 40
-_ERROR_COLOR = "#d1242f"
+_ERROR_COLOR = tokens.ERROR
 
 
 _COL_ENABLED = 0
@@ -39,44 +39,7 @@ _COL_PATTERN = 2
 _COL_DESC = 3
 _HEADERS = ["启用", "类型", "规则内容", "说明"]
 
-_TABLE_STYLE = f"""
-    QTableWidget {{
-        background: {tokens.BG_WHITE};
-        alternate-background-color: {tokens.BG_ALT_ROW};
-        color: {tokens.TEXT_PRIMARY};
-        border: 1px solid {tokens.BORDER_LIGHT};
-        border-radius: 8px;
-        gridline-color: transparent;
-        selection-background-color: {tokens.BG_SELECTED};
-        selection-color: {tokens.TEXT_PRIMARY};
-        outline: none;
-    }}
-    QTableWidget::item {{
-        padding: 5px 10px;
-        border: none;
-        border-bottom: 1px solid {tokens.BORDER_MID};
-    }}
-    QTableWidget::item:hover {{
-        background: {tokens.BG_HOVER};
-        color: {tokens.TEXT_PRIMARY};
-    }}
-    QTableWidget::item:selected {{
-        background: {tokens.BG_SELECTED};
-        color: {tokens.TEXT_PRIMARY};
-    }}
-    QTableWidget::item:selected:hover {{
-        background: {tokens.BG_SELECTED_HOVER};
-        color: {tokens.TEXT_PRIMARY};
-    }}
-    QHeaderView::section {{
-        background: {tokens.BG_ALT_ROW};
-        color: {tokens.TEXT_SECONDARY};
-        border: none;
-        border-bottom: 1px solid {tokens.BORDER_LIGHT};
-        padding: 5px 10px;
-        font-weight: bold;
-    }}
-"""
+_TABLE_STYLE = tokens.table_qss("QTableWidget", tokens.RULE_TABLE_HEADER_QSS)
 
 
 class _EditRuleDialog(QDialog):
