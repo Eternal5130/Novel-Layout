@@ -664,6 +664,7 @@ class AppWindow(QMainWindow):
         self.source_preview_view.setContextMenuPolicy(Qt.CustomContextMenu)
         self.source_preview_view.customContextMenuRequested.connect(self._show_source_preview_context_menu)
         self._build_source_search_bar()
+        self._build_welcome_overlay()
         self.result_outline_tab = QWidget(self)
         outline_layout = QHBoxLayout(self.result_outline_tab)
         outline_layout.setContentsMargins(0, 0, 0, 0)
@@ -783,6 +784,25 @@ class AppWindow(QMainWindow):
         search_row.addWidget(self.source_search_next_button)
 
         self.source_preview_tab.layout().insertLayout(0, search_row)
+
+    def _build_welcome_overlay(self) -> None:
+        """Create a QTextBrowser overlay on top of the source preview tab.
+
+        Shown on launch and hidden as soon as a file is opened.  The overlay
+        is parented to the source_preview_tab so it resizes together with it.
+        """
+        self.welcome_overlay = QTextBrowser(self.source_preview_tab)
+        self.welcome_overlay.setOpenLinks(False)
+        self.welcome_overlay.setFrameShape(QTextBrowser.NoFrame)
+        self.welcome_overlay.setStyleSheet(f"background: {tokens.BG_SURFACE};")
+        self.welcome_overlay.setHtml(self._build_welcome_card())
+        self.welcome_overlay.raise_()
+        self.welcome_overlay.show()
+        self.source_preview_tab.installEventFilter(self)
+
+    def _hide_welcome_overlay(self) -> None:
+        if hasattr(self, "welcome_overlay") and self.welcome_overlay.isVisible():
+            self.welcome_overlay.hide()
 
     def _build_diagnostics_tab(self) -> QWidget:
         tab = QWidget(self)
@@ -1021,6 +1041,8 @@ class AppWindow(QMainWindow):
         self.detection_table.setStyleSheet(_DETECTION_TABLE_STYLE)
         self.detection_table.setItemDelegate(DetectionTableDelegate(self.detection_table))
         self.detection_table.selectionModel().selectionChanged.connect(self._handle_selected_detection)
+        self.detection_table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.detection_table.customContextMenuRequested.connect(self._show_detection_table_context_menu)
         detections_layout.addWidget(self.detection_table, 1)
 
         button_row = QHBoxLayout()
@@ -1039,29 +1061,35 @@ class AppWindow(QMainWindow):
         self.reset_button.setToolTip("把选中的识别结果重置为待处理（支持多选）")
         self.reset_button.clicked.connect(self.reset_selected_detection)
         button_row.addWidget(self.reset_button)
-        detections_layout.addLayout(button_row)
 
-        batch_row = QHBoxLayout()
-        batch_row.setSpacing(4)
-        self.batch_confirm_noise_button = QPushButton("全确认冗余")
-        self.batch_confirm_noise_button.setToolTip("将所有冗余识别结果批量设为已确认")
-        self.batch_confirm_noise_button.clicked.connect(
+        # Batch operations in a dropdown menu
+        self.batch_button = QToolButton(self)
+        self.batch_button.setText("批量操作  ▾")
+        self.batch_button.setToolTip("对所有识别结果执行批量操作")
+        self.batch_button.setPopupMode(QToolButton.InstantPopup)
+        self.batch_button.setToolButtonStyle(Qt.ToolButtonTextOnly)
+        self.batch_button.setStyleSheet(
+            "QToolButton { padding: 4px 8px; } "
+            "QToolButton::menu-indicator { image: none; width: 0; }"
+        )
+        batch_menu = QMenu(self.batch_button)
+        self.batch_confirm_noise_action = batch_menu.addAction("全确认冗余")
+        self.batch_confirm_noise_action.setToolTip("将所有冗余识别结果批量设为已确认")
+        self.batch_confirm_noise_action.triggered.connect(
             lambda: self._batch_change_status(DetectionKind.NOISE, DetectionStatus.CONFIRMED)
         )
-        batch_row.addWidget(self.batch_confirm_noise_button)
-
-        self.batch_ignore_chapter_button = QPushButton("全忽略章节")
-        self.batch_ignore_chapter_button.setToolTip("将所有章节识别结果批量设为已忽略")
-        self.batch_ignore_chapter_button.clicked.connect(
+        self.batch_ignore_chapter_action = batch_menu.addAction("全忽略章节")
+        self.batch_ignore_chapter_action.setToolTip("将所有章节识别结果批量设为已忽略")
+        self.batch_ignore_chapter_action.triggered.connect(
             lambda: self._batch_change_status(DetectionKind.CHAPTER, DetectionStatus.IGNORED)
         )
-        batch_row.addWidget(self.batch_ignore_chapter_button)
+        self.batch_reset_all_action = batch_menu.addAction("重置全部")
+        self.batch_reset_all_action.setToolTip("将所有识别结果重置为待处理")
+        self.batch_reset_all_action.triggered.connect(self._batch_reset_all)
+        self.batch_button.setMenu(batch_menu)
+        button_row.addWidget(self.batch_button)
 
-        self.batch_reset_all_button = QPushButton("重置全部")
-        self.batch_reset_all_button.setToolTip("将所有识别结果重置为待处理")
-        self.batch_reset_all_button.clicked.connect(self._batch_reset_all)
-        batch_row.addWidget(self.batch_reset_all_button)
-        detections_layout.addLayout(batch_row)
+        detections_layout.addLayout(button_row)
 
         layout.addWidget(detections_group, 4)
 
@@ -1455,7 +1483,9 @@ class AppWindow(QMainWindow):
         self._refresh_editor_panel()
         self._refresh_summary_labels()
         if len(changed_rows) > 1:
-            self.statusBar().showMessage(f"已更新 {len(changed_rows)} 条识别结果的状态。")
+            self.statusBar().showMessage(self._build_detection_status_message())
+        elif len(changed_rows) == 1:
+            self.statusBar().showMessage(self._build_detection_status_message())
 
     def _start_task(self, task: QRunnable, finished_slot, error_slot) -> None:
         """Start a cancellable background task on the pool.
@@ -1601,9 +1631,7 @@ class AppWindow(QMainWindow):
             self.confirm_button,
             self.ignore_button,
             self.reset_button,
-            self.batch_confirm_noise_button,
-            self.batch_ignore_chapter_button,
-            self.batch_reset_all_button,
+            self.batch_button,
             self.chapter_list,
             self.chapter_search_input,
             self.result_outline_search_input,
@@ -1685,7 +1713,7 @@ class AppWindow(QMainWindow):
         self._mark_diagnostics_stale()
         self._refresh_summary_labels()
         self._ensure_detection_selection()
-        self._set_busy(False, f"扫描完成：共 {len(document.lines)} 行，识别到 {len(detections)} 条结果。")
+        self._set_busy(False, self._build_scan_summary_message())
         self._refresh_editor_panel()
         self._recompute_search_matches(jump_to_first=False)
         self._active_tasks.clear()
@@ -1695,7 +1723,9 @@ class AppWindow(QMainWindow):
         self.preview_tabs.setCurrentWidget(self.result_outline_tab)
         self._populate_result_outline()
         self._refresh_summary_labels()
-        self._set_busy(False, "整理完成。")
+        result_chapters = len(processed_document.chapters)
+        result_lines = len(processed_document.lines)
+        self._set_busy(False, f"整理完成：生成 {result_chapters} 个章节 | 共 {result_lines} 行")
         self._active_tasks.clear()
 
     def _handle_task_error(self, message: str) -> None:
@@ -1802,6 +1832,46 @@ class AppWindow(QMainWindow):
             self.ai_sample_summary_label.setText(f"AI规则样例 {count} 条")
         if hasattr(self, "clear_ai_samples_button"):
             self.clear_ai_samples_button.setEnabled((not self._busy) and count > 0)
+
+    def _show_detection_table_context_menu(self, pos) -> None:
+        """Show context menu for detection table with actions for selected items."""
+        if not self.detections or self._busy:
+            return
+
+        index = self.detection_table.indexAt(pos)
+        selection_model = self.detection_table.selectionModel()
+        if index.isValid() and selection_model is not None and not selection_model.isSelected(index):
+            selection_model.setCurrentIndex(index, QItemSelectionModel.ClearAndSelect)
+
+        has_selection = len(self.detection_table.selectionModel().selectedRows()) > 0
+
+        menu = QMenu(self)
+        confirm_action = menu.addAction("确认")
+        ignore_action = menu.addAction("忽略")
+        reset_action = menu.addAction("重置")
+        menu.addSeparator()
+        batch_menu = menu.addMenu("批量操作")
+        batch_confirm_noise_action = batch_menu.addAction("全确认冗余")
+        batch_ignore_chapter_action = batch_menu.addAction("全忽略章节")
+        batch_reset_all_action = batch_menu.addAction("重置全部")
+
+        confirm_action.setEnabled(has_selection)
+        ignore_action.setEnabled(has_selection)
+        reset_action.setEnabled(has_selection)
+
+        chosen = menu.exec(self.detection_table.viewport().mapToGlobal(pos))
+        if chosen == confirm_action:
+            self.confirm_selected_detection()
+        elif chosen == ignore_action:
+            self.ignore_selected_detection()
+        elif chosen == reset_action:
+            self.reset_selected_detection()
+        elif chosen == batch_confirm_noise_action:
+            self._batch_change_status(DetectionKind.NOISE, DetectionStatus.CONFIRMED)
+        elif chosen == batch_ignore_chapter_action:
+            self._batch_change_status(DetectionKind.CHAPTER, DetectionStatus.IGNORED)
+        elif chosen == batch_reset_all_action:
+            self._batch_reset_all()
 
     def _show_source_preview_context_menu(self, pos) -> None:
         if not self.document_state.lines:
@@ -2177,6 +2247,7 @@ class AppWindow(QMainWindow):
         # center=True forces a re-centered render (used by search jumps); the
         # default preserves the current scroll position for in-place navigation.
         self._render_source_preview(preserve_view=not center)
+        self._select_chapter_row_for_line(line_number)
         self._refresh_editor_panel()
         if switch_to_source_preview:
             self.preview_tabs.setCurrentWidget(self.source_preview_tab)
@@ -2291,6 +2362,26 @@ class AppWindow(QMainWindow):
 
             if item.status == DetectionStatus.PENDING:
                 self.pending_count += 1
+
+    def _build_scan_summary_message(self) -> str:
+        """Build a detailed status bar message after scan completion."""
+        parts = [f"扫描完成：发现 {self.chapter_count} 个章节"]
+        if self.noise_count > 0:
+            parts.append(f"{self.noise_count} 条冗余")
+        if self.pending_count > 0:
+            parts.append(f"待处理 {self.pending_count} 条")
+        else:
+            parts.append("全部已确认")
+        return " | ".join(parts)
+
+    def _build_detection_status_message(self) -> str:
+        """Build a status bar message showing current detection review progress."""
+        confirmed = sum(1 for d in self.detections if d.status == DetectionStatus.CONFIRMED)
+        ignored = sum(1 for d in self.detections if d.status == DetectionStatus.IGNORED)
+        total = len(self.detections)
+        if self.pending_count == 0:
+            return f"识别结果已全部处理：已确认 {confirmed} 条 | 已忽略 {ignored} 条"
+        return f"待处理 {self.pending_count}/{total} 条 | 已确认 {confirmed} | 已忽略 {ignored}"
 
     def _update_detection_counters(
         self,
@@ -3373,6 +3464,9 @@ class AppWindow(QMainWindow):
             widget.viewport().installEventFilter(self)
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802 - Qt override
+        if obj is self.source_preview_tab and event.type() == QEvent.Resize:
+            if hasattr(self, "welcome_overlay") and self.welcome_overlay.isVisible():
+                self.welcome_overlay.setGeometry(self.source_preview_tab.rect())
         if event.type() == QEvent.Wheel and (event.modifiers() & Qt.ControlModifier):
             delta = event.angleDelta().y()
             if delta:
@@ -3424,6 +3518,8 @@ class AppWindow(QMainWindow):
 
     def _show_placeholder_previews(self, message: str) -> None:
         self.source_preview_range = None
+        if message != "请打开文件以开始":
+            self._hide_welcome_overlay()
         self._render_preview_rows(
             meta_label=self.source_preview_meta_label,
             view=self.source_preview_view,
@@ -3436,6 +3532,51 @@ class AppWindow(QMainWindow):
             meta_text=message,
             preserve_scroll=False,
         )
+
+    def _build_welcome_card(self) -> str:
+        """Build an HTML welcome card for the empty state.
+
+        Uses inline styles and a minimal subset of HTML because QTextBrowser
+        only supports a limited CSS subset (no class selectors, no flexbox).
+        """
+        font_size = int(13 * self.preview_scale)
+        title_size = int(20 * self.preview_scale)
+        return f"""
+        <div style="padding: 40px 24px;">
+            <table width="100%" cellpadding="0" cellspacing="0" style="max-width: 520px; margin: 0 auto;">
+                <tr><td align="center" style="padding-bottom: 8px; font-size: 36px;">📄</td></tr>
+                <tr><td align="center" style="
+                    color: {tokens.TEXT_PRIMARY};
+                    font-size: {title_size}px;
+                    font-weight: bold;
+                    padding-bottom: 20px;
+                ">小说排版助手</td></tr>
+                <tr><td style="
+                    color: {tokens.TEXT_SECONDARY};
+                    font-size: {font_size}px;
+                    line-height: 1.8;
+                    padding-bottom: 20px;
+                ">
+                    <b>快速开始：</b><br/>
+                    <br/>
+                    1. 点击工具栏"<b style="color: {tokens.TEXT_PRIMARY};">打开文件</b>"或拖拽 TXT/EPUB 文件到窗口<br/>
+                    2. 检查识别结果，确认章节和冗余内容<br/>
+                    3. 点击"<b style="color: {tokens.TEXT_PRIMARY};">执行整理</b>"生成排版后的文本<br/>
+                    4. 点击"<b style="color: {tokens.TEXT_PRIMARY};">导出 TXT</b>"保存为新文件
+                </td></tr>
+                <tr><td style="
+                    padding: 14px 16px;
+                    background: {tokens.BG_ALT_ROW};
+                    border-radius: 8px;
+                    color: {tokens.TEXT_SECONDARY};
+                    font-size: {font_size}px;
+                    line-height: 1.6;
+                ">
+                    💡 <b>提示：</b>支持拖拽文件快速打开 | 可自定义规则和快捷键 | 支持 AI 辅助生成规则
+                </td></tr>
+            </table>
+        </div>
+        """
 
     def _refresh_summary_labels(self) -> None:
         source_label = self.document_state.source_path.name if self.document_state.source_path else "未打开"
