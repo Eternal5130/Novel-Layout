@@ -24,6 +24,11 @@ _SYSTEM_PROMPT = (
     "不要输出 JSON 以外的文字。"
 )
 
+# Exposed as the built-in default so the UI can preview it and offer a
+# "restore default" action. AiSettings stores an empty string to mean "use
+# this default".
+DEFAULT_SYSTEM_PROMPT = _SYSTEM_PROMPT
+
 _RULE_TYPE_LABELS = {
     "chapter": "章节标题规则",
     "noise": "冗余内容规则",
@@ -47,6 +52,9 @@ _RULE_TYPE_INSTRUCTIONS = {
         "不要生成会改动大量无关正文的泛化规则。type 必须是 replace。"
     ),
 }
+
+# Exposed as built-in defaults for the same reason as DEFAULT_SYSTEM_PROMPT.
+DEFAULT_RULE_TYPE_INSTRUCTIONS = dict(_RULE_TYPE_INSTRUCTIONS)
 
 _JSON_OBJECT_RE = re.compile(r"\{.*\}", re.DOTALL)
 
@@ -151,10 +159,19 @@ class AiRegexService:
         self._extract_content(payload)
 
     def _system_prompt(self) -> str:
+        base = self._settings.system_prompt.strip() or _SYSTEM_PROMPT
         extra = self._settings.extra_instructions.strip()
         if extra:
-            return f"{_SYSTEM_PROMPT}\n\n额外要求：{extra}"
-        return _SYSTEM_PROMPT
+            return f"{base}\n\n额外要求：{extra}"
+        return base
+
+    def _rule_type_instruction(self, rule_type: str) -> str:
+        custom = {
+            "chapter": self._settings.chapter_instruction,
+            "noise": self._settings.noise_instruction,
+            "replace": self._settings.replace_instruction,
+        }.get(rule_type, "").strip()
+        return custom or _RULE_TYPE_INSTRUCTIONS[rule_type]
 
     def _build_user_prompt(
         self,
@@ -195,7 +212,7 @@ class AiRegexService:
 
         return (
             f"规则类型：{_RULE_TYPE_LABELS[rule_type]}\n"
-            f"{_RULE_TYPE_INSTRUCTIONS[rule_type]}\n\n"
+            f"{self._rule_type_instruction(rule_type)}\n\n"
             "请根据以下用户选中的样例生成正则。\n"
             "要求：\n"
             "- 可以输出多条规则，优先保守准确。\n"
@@ -233,7 +250,7 @@ class AiRegexService:
 
         return (
             f"规则类型：{_RULE_TYPE_LABELS['replace']}\n"
-            f"{_RULE_TYPE_INSTRUCTIONS['replace']}\n\n"
+            f"{self._rule_type_instruction('replace')}\n\n"
             "要求：\n"
             "- 可以输出多条规则，优先保守准确。\n"
             "- 每条规则至少应能完成一个样例对的转换。\n"

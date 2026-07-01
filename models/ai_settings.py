@@ -19,6 +19,12 @@ class AiSettings:
     chunk_size: int = 200
     temperature: float = 0.0
     extra_instructions: str = ""
+    # Custom prompts. Empty string means "use the built-in default", so old
+    # config files and users who never touch these keep the current behavior.
+    system_prompt: str = ""
+    chapter_instruction: str = ""
+    noise_instruction: str = ""
+    replace_instruction: str = ""
 
     def is_configured(self) -> bool:
         return bool(self.base_url.strip() and self.model.strip())

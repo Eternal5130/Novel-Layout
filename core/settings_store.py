@@ -25,6 +25,10 @@ class SettingsStore:
                 chunk_size=int(data.get("chunk_size", defaults.chunk_size)),
                 temperature=float(data.get("temperature", defaults.temperature)),
                 extra_instructions=str(data.get("extra_instructions", defaults.extra_instructions)),
+                system_prompt=str(data.get("system_prompt", defaults.system_prompt)),
+                chapter_instruction=str(data.get("chapter_instruction", defaults.chapter_instruction)),
+                noise_instruction=str(data.get("noise_instruction", defaults.noise_instruction)),
+                replace_instruction=str(data.get("replace_instruction", defaults.replace_instruction)),
             )
         except Exception:
             return AiSettings()
@@ -38,6 +42,10 @@ class SettingsStore:
             "chunk_size": settings.chunk_size,
             "temperature": settings.temperature,
             "extra_instructions": settings.extra_instructions,
+            "system_prompt": settings.system_prompt,
+            "chapter_instruction": settings.chapter_instruction,
+            "noise_instruction": settings.noise_instruction,
+            "replace_instruction": settings.replace_instruction,
         }
         _SETTINGS_PATH.write_text(
             json.dumps(data, ensure_ascii=False, indent=2),
