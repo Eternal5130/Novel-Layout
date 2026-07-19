@@ -67,9 +67,11 @@ from models.document_state import DocumentState
 from models.edit_operation import EditOperation
 from models.processed_document import LayoutOptions, ProcessedDocument
 from models.review_item import DetectionItem, DetectionKind, DetectionStatus
+from models.rule_set import NoiseAction, NoiseConfidence, ScanRule
 from ui import tokens
 from ui.detection_table_model import DetectionFilterProxyModel, DetectionTableModel, DetectionTableDelegate
 from ui.error_dialog import show_scrollable_error
+from ui.export_summary_dialog import ExportSummaryDialog
 from ui.preview_list import (
     PreviewBadge,
     PreviewListDelegate,
@@ -842,6 +844,12 @@ class AppWindow(QMainWindow):
         splitter.setSizes([360, 220])
         layout.addWidget(splitter, 1)
 
+        self.diagnostic_suggest_button = QPushButton("生成冗余规则", tab)
+        self.diagnostic_suggest_button.setToolTip("根据当前高频重复内容生成一条待确认的整行冗余规则")
+        self.diagnostic_suggest_button.clicked.connect(self._suggest_noise_rule_from_diagnostic)
+        self.diagnostic_suggest_button.setVisible(False)
+        layout.addWidget(self.diagnostic_suggest_button)
+
         return tab
 
     def _build_actions_panel(self) -> QWidget:
@@ -955,9 +963,9 @@ class AppWindow(QMainWindow):
         self.split_long_lines_checkbox.setToolTip("将超长段落按标点拆分")
         options_layout.addWidget(self.split_long_lines_checkbox, 2, 0)
 
-        self.auto_confirm_noise_checkbox = QCheckBox("自动确认冗余")
+        self.auto_confirm_noise_checkbox = QCheckBox("自动确认高可信冗余")
         self.auto_confirm_noise_checkbox.setChecked(False)
-        self.auto_confirm_noise_checkbox.setToolTip("扫描后自动将识别到的冗余内容标记为已确认")
+        self.auto_confirm_noise_checkbox.setToolTip("扫描后仅将高可信度冗余标记为已确认")
         options_layout.addWidget(self.auto_confirm_noise_checkbox, 2, 1)
 
         convert_label = QLabel("简繁转换：")
@@ -1007,6 +1015,16 @@ class AppWindow(QMainWindow):
         self.detection_status_combo.currentIndexChanged.connect(self._apply_detection_filter)
         filter_row.addWidget(self.detection_status_combo, 1)
 
+        self.detection_confidence_combo = QComboBox(self)
+        self.detection_confidence_combo.setToolTip("按冗余识别结果的可信度筛选")
+        self.detection_confidence_combo.addItem("全部可信度", None)
+        self.detection_confidence_combo.addItem("高可信度", "high")
+        self.detection_confidence_combo.addItem("中可信度", "medium")
+        self.detection_confidence_combo.addItem("低可信度", "low")
+        self.detection_confidence_combo.setStyleSheet(_FILTER_COMBO_STYLE)
+        self.detection_confidence_combo.currentIndexChanged.connect(self._apply_detection_filter)
+        filter_row.addWidget(self.detection_confidence_combo, 1)
+
         self.detection_dup_checkbox = QCheckBox(
             "仅重复标题", self
         )
@@ -1024,7 +1042,8 @@ class AppWindow(QMainWindow):
         header = self.detection_table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
         header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(2, QHeaderView.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.Stretch)
         self.detection_table.verticalHeader().setVisible(False)
         self.detection_table.setSelectionBehavior(QTableView.SelectRows)
         self.detection_table.setSelectionMode(QTableView.ExtendedSelection)
@@ -1367,6 +1386,17 @@ class AppWindow(QMainWindow):
             self.statusBar().showMessage("请先执行整理，再导出 TXT。")
             return
 
+        summary_dialog = ExportSummaryDialog(
+            processed_document=self.processed_document,
+            detections=self.detections,
+            source_line_count=len(self.document_state.lines),
+            source_word_count=sum(len(line.strip()) for line in self.document_state.lines),
+            parent=self,
+        )
+        if summary_dialog.exec() != QDialog.Accepted:
+            self.statusBar().showMessage("已返回复核，未导出文件。")
+            return
+
         default_name = "整理后.txt"
         default_dir = self.view_store.get_last_open_dir() or str(Path.cwd())
         if self.document_state.source_path is not None:
@@ -1664,11 +1694,11 @@ class AppWindow(QMainWindow):
         carried: dict[tuple, deque] = defaultdict(deque)
         for item in sorted(old_detections, key=lambda d: d.line_number):
             if item.status != DetectionStatus.PENDING:
-                carried[(item.kind, item.text)].append(item.status)
+                carried[(item.kind, item.text, item.rule_pattern, item.action)].append(item.status)
         if not carried:
             return
         for item in sorted(new_detections, key=lambda d: d.line_number):
-            queue = carried.get((item.kind, item.text))
+            queue = carried.get((item.kind, item.text, item.rule_pattern, item.action))
             if queue:
                 item.status = queue.popleft()
 
@@ -1687,7 +1717,11 @@ class AppWindow(QMainWindow):
         # auto-confirm noise if option is enabled (only touches items still pending)
         if self.auto_confirm_noise_checkbox.isChecked():
             for item in self.detections:
-                if item.kind == DetectionKind.NOISE and item.status == DetectionStatus.PENDING:
+                if (
+                    item.kind == DetectionKind.NOISE
+                    and item.status == DetectionStatus.PENDING
+                    and item.confidence == NoiseConfidence.HIGH
+                ):
                     item.status = DetectionStatus.CONFIRMED
 
         max_line = max(1, len(document.lines))
@@ -2588,6 +2622,7 @@ class AppWindow(QMainWindow):
             self.diagnostics_table.setRowCount(0)
             self.diagnostics_summary_label.setText(message)
             self._set_diag_html(f"<div class='meta'>{escape(message)}</div>")
+            self.diagnostic_suggest_button.setVisible(False)
 
     def _populate_diagnostics(self) -> None:
         self.diagnostics_table.blockSignals(True)
@@ -2658,6 +2693,38 @@ class AppWindow(QMainWindow):
         if detail:
             body += f"<div class='line'><strong>详情：</strong><br/>{detail}</div>"
         self._set_diag_html(body)
+        self.diagnostic_suggest_button.setVisible(bool(item.suggested_rule_pattern))
+
+    def _suggest_noise_rule_from_diagnostic(self) -> None:
+        rows = self.diagnostics_table.selectionModel().selectedRows() if self.diagnostics_table.selectionModel() else []
+        if not rows:
+            return
+        row = rows[0].row()
+        if not (0 <= row < len(self.diagnostic_items)):
+            return
+        item = self.diagnostic_items[row]
+        if not item.suggested_rule_pattern:
+            return
+        rule = ScanRule(
+            kind="regex",
+            pattern=item.suggested_rule_pattern,
+            enabled=True,
+            built_in=False,
+            description=item.suggested_rule_description,
+            confidence=NoiseConfidence.HIGH,
+            action=NoiseAction.REMOVE_LINE,
+        )
+        dialog = RuleManagerDialog(
+            self.rule_set,
+            sample_lines=self.document_state.lines,
+            suggested_noise_rule=rule,
+            parent=self,
+        )
+        if dialog.exec() == QDialog.Accepted:
+            self.rule_set = dialog.rule_set
+            self.rule_store.save(self.rule_set)
+            if self.document_state.lines:
+                self.refresh_detection_results()
 
     def _diagnostic_summary_text(self) -> str:
         total = len(self.diagnostic_items)
@@ -2853,6 +2920,9 @@ class AppWindow(QMainWindow):
         )
         self.detection_filter_proxy_model.set_status_filter(
             self.detection_status_combo.currentData()
+        )
+        self.detection_filter_proxy_model.set_confidence_filter(
+            self.detection_confidence_combo.currentData()
         )
         self.detection_filter_proxy_model.set_dup_only(
             self.detection_dup_checkbox.isChecked()
@@ -3135,7 +3205,10 @@ class AppWindow(QMainWindow):
         if self.detect_ads_checkbox.isChecked():
             item = NoiseScanService(self.rule_set.noise_rules).detect_line(line_number, text)
             if item is not None:
-                if self.auto_confirm_noise_checkbox.isChecked():
+                if (
+                    self.auto_confirm_noise_checkbox.isChecked()
+                    and item.confidence == NoiseConfidence.HIGH
+                ):
                     item.status = DetectionStatus.CONFIRMED
                 self.detections.append(item)
 

@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
 )
 
-from models.rule_set import ReplaceRule, RuleSet, ScanRule
+from models.rule_set import NoiseAction, NoiseConfidence, ReplaceRule, RuleSet, ScanRule
 from ui import tokens
 
 _PREVIEW_LIMIT = 50
@@ -37,7 +37,9 @@ _COL_ENABLED = 0
 _COL_KIND = 1
 _COL_PATTERN = 2
 _COL_DESC = 3
-_HEADERS = ["启用", "类型", "规则内容", "说明"]
+_COL_CONFIDENCE = 4
+_COL_ACTION = 5
+_HEADERS = ["启用", "类型", "规则内容", "说明", "可信度", "处理方式"]
 
 _TABLE_STYLE = tokens.table_qss("QTableWidget", tokens.RULE_TABLE_HEADER_QSS)
 
@@ -50,10 +52,11 @@ class _EditRuleDialog(QDialog):
         rule: ScanRule | None = None,
         mode: str = "match",
         sample_lines: list[str] | None = None,
+        creating: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("编辑规则" if rule else "新增规则")
+        self.setWindowTitle("新增规则" if rule is None or creating else "编辑规则")
         self.setMinimumWidth(460)
         self._mode = mode  # "match" = 章节标题（行首匹配），"search" = 冗余内容（任意位置）
         self._sample_lines = sample_lines or []
@@ -73,6 +76,20 @@ class _EditRuleDialog(QDialog):
         self._desc_edit = QLineEdit()
         self._desc_edit.setPlaceholderText("可选说明")
         form.addRow("说明：", self._desc_edit)
+
+        self._confidence_combo: QComboBox | None = None
+        self._action_combo: QComboBox | None = None
+        if self._mode == "search":
+            self._confidence_combo = QComboBox()
+            self._confidence_combo.addItem("高可信度", NoiseConfidence.HIGH.value)
+            self._confidence_combo.addItem("中可信度", NoiseConfidence.MEDIUM.value)
+            self._confidence_combo.addItem("低可信度", NoiseConfidence.LOW.value)
+            form.addRow("可信度：", self._confidence_combo)
+
+            self._action_combo = QComboBox()
+            self._action_combo.addItem(NoiseAction.REMOVE_LINE.label, NoiseAction.REMOVE_LINE.value)
+            self._action_combo.addItem(NoiseAction.REMOVE_MATCH.label, NoiseAction.REMOVE_MATCH.value)
+            form.addRow("处理方式：", self._action_combo)
 
         layout.addLayout(form)
 
@@ -99,6 +116,12 @@ class _EditRuleDialog(QDialog):
                 self._kind_combo.setCurrentIndex(idx)
             self._pattern_edit.setText(rule.pattern)
             self._desc_edit.setText(rule.description)
+            if self._confidence_combo is not None:
+                idx = self._confidence_combo.findData(rule.confidence.value)
+                self._confidence_combo.setCurrentIndex(max(0, idx))
+            if self._action_combo is not None:
+                idx = self._action_combo.findData(rule.action.value)
+                self._action_combo.setCurrentIndex(max(0, idx))
 
         self._preview_timer = QTimer(self)
         self._preview_timer.setSingleShot(True)
@@ -106,6 +129,8 @@ class _EditRuleDialog(QDialog):
         self._preview_timer.timeout.connect(self._update_preview)
         self._pattern_edit.textChanged.connect(self._preview_timer.start)
         self._kind_combo.currentIndexChanged.connect(self._preview_timer.start)
+        if self._action_combo is not None:
+            self._action_combo.currentIndexChanged.connect(self._preview_timer.start)
         self._update_preview()
 
     def _update_preview(self) -> None:
@@ -145,7 +170,11 @@ class _EditRuleDialog(QDialog):
             if matched:
                 total += 1
                 if len(hits) < _PREVIEW_LIMIT:
-                    hits.append(stripped)
+                    if self._action_combo is not None and self._action_combo.currentData() == NoiseAction.REMOVE_MATCH.value:
+                        changed = compiled.sub("", stripped)
+                        hits.append(f"{stripped}  →  {changed}")
+                    else:
+                        hits.append(stripped)
 
         self._preview_status.setStyleSheet(f"color: {tokens.TEXT_SECONDARY};")
         if total == 0:
@@ -163,12 +192,24 @@ class _EditRuleDialog(QDialog):
         self.accept()
 
     def get_rule(self, original: ScanRule | None = None) -> ScanRule:
+        confidence = (
+            self._confidence_combo.currentData()
+            if self._confidence_combo is not None
+            else (original.confidence if original else NoiseConfidence.MEDIUM)
+        )
+        action = (
+            self._action_combo.currentData()
+            if self._action_combo is not None
+            else (original.action if original else NoiseAction.REMOVE_LINE)
+        )
         return ScanRule(
             kind=self._kind_combo.currentData(),
             pattern=self._pattern_edit.text().strip(),
             enabled=original.enabled if original else True,
             built_in=False,
             description=self._desc_edit.text().strip(),
+            confidence=confidence,
+            action=action,
         )
 
 
@@ -190,12 +231,17 @@ class _RuleTab(QWidget):
         layout.setContentsMargins(8, 8, 8, 8)
 
         # Table
-        self._table = QTableWidget(0, 4)
+        self._table = QTableWidget(0, len(_HEADERS))
         self._table.setHorizontalHeaderLabels(_HEADERS)
         self._table.horizontalHeader().setSectionResizeMode(_COL_ENABLED, QHeaderView.ResizeToContents)
         self._table.horizontalHeader().setSectionResizeMode(_COL_KIND, QHeaderView.ResizeToContents)
         self._table.horizontalHeader().setSectionResizeMode(_COL_PATTERN, QHeaderView.Stretch)
         self._table.horizontalHeader().setSectionResizeMode(_COL_DESC, QHeaderView.ResizeToContents)
+        self._table.horizontalHeader().setSectionResizeMode(_COL_CONFIDENCE, QHeaderView.ResizeToContents)
+        self._table.horizontalHeader().setSectionResizeMode(_COL_ACTION, QHeaderView.ResizeToContents)
+        if self._mode != "search":
+            self._table.setColumnHidden(_COL_CONFIDENCE, True)
+            self._table.setColumnHidden(_COL_ACTION, True)
         self._table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self._table.setSelectionMode(QAbstractItemView.SingleSelection)
         self._table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -245,8 +291,33 @@ class _RuleTab(QWidget):
             kind_raw = self._table.item(row, _COL_KIND).data(Qt.UserRole) if self._table.item(row, _COL_KIND) else "regex"
             pattern = self._table.item(row, _COL_PATTERN).text() if self._table.item(row, _COL_PATTERN) else ""
             desc = self._table.item(row, _COL_DESC).text() if self._table.item(row, _COL_DESC) else ""
-            rules.append(ScanRule(kind=kind_raw, pattern=pattern, enabled=enabled, built_in=False, description=desc))
+            confidence = self._table.item(row, _COL_CONFIDENCE).data(Qt.UserRole)
+            action = self._table.item(row, _COL_ACTION).data(Qt.UserRole)
+            rules.append(
+                ScanRule(
+                    kind=kind_raw,
+                    pattern=pattern,
+                    enabled=enabled,
+                    built_in=False,
+                    description=desc,
+                    confidence=confidence or NoiseConfidence.MEDIUM,
+                    action=action or NoiseAction.REMOVE_LINE,
+                )
+            )
         return rules
+
+    def add_suggested_rule(self, rule: ScanRule) -> None:
+        dialog = _EditRuleDialog(
+            rule=rule,
+            mode=self._mode,
+            sample_lines=self._sample_lines,
+            creating=True,
+            parent=self,
+        )
+        if dialog.exec() == QDialog.Accepted:
+            self._append_row(dialog.get_rule(rule))
+            self._table.selectRow(self._table.rowCount() - 1)
+            self._on_selection_changed()
 
     # ------------------------------------------------------------------
     # Private helpers
@@ -288,6 +359,18 @@ class _RuleTab(QWidget):
         desc_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
         self._table.setItem(row, _COL_DESC, desc_item)
 
+        confidence_item = QTableWidgetItem(rule.confidence.label)
+        confidence_item.setData(Qt.UserRole, rule.confidence.value)
+        confidence_item.setTextAlignment(Qt.AlignCenter)
+        confidence_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+        self._table.setItem(row, _COL_CONFIDENCE, confidence_item)
+
+        action_item = QTableWidgetItem(rule.action.label)
+        action_item.setData(Qt.UserRole, rule.action.value)
+        action_item.setTextAlignment(Qt.AlignCenter)
+        action_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+        self._table.setItem(row, _COL_ACTION, action_item)
+
     def _current_row(self) -> int:
         rows = self._table.selectionModel().selectedRows()
         return rows[0].row() if rows else -1
@@ -298,7 +381,17 @@ class _RuleTab(QWidget):
         kind_raw = self._table.item(row, _COL_KIND).data(Qt.UserRole) if self._table.item(row, _COL_KIND) else "regex"
         pattern = self._table.item(row, _COL_PATTERN).text() if self._table.item(row, _COL_PATTERN) else ""
         desc = self._table.item(row, _COL_DESC).text() if self._table.item(row, _COL_DESC) else ""
-        return ScanRule(kind=kind_raw, pattern=pattern, enabled=enabled, built_in=False, description=desc)
+        confidence = self._table.item(row, _COL_CONFIDENCE).data(Qt.UserRole)
+        action = self._table.item(row, _COL_ACTION).data(Qt.UserRole)
+        return ScanRule(
+            kind=kind_raw,
+            pattern=pattern,
+            enabled=enabled,
+            built_in=False,
+            description=desc,
+            confidence=confidence or NoiseConfidence.MEDIUM,
+            action=action or NoiseAction.REMOVE_LINE,
+        )
 
     def _on_selection_changed(self) -> None:
         row = self._current_row()
@@ -648,6 +741,7 @@ class RuleManagerDialog(QDialog):
         self,
         rule_set: RuleSet,
         sample_lines: list[str] | None = None,
+        suggested_noise_rule: ScanRule | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -676,6 +770,9 @@ class RuleManagerDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
+        if suggested_noise_rule is not None:
+            QTimer.singleShot(0, lambda: self._open_suggested_noise_rule(suggested_noise_rule))
+
     @property
     def rule_set(self) -> RuleSet:
         return self._rule_set
@@ -687,3 +784,7 @@ class RuleManagerDialog(QDialog):
             replace_rules=self._replace_tab.get_rules(),
         )
         self.accept()
+
+    def _open_suggested_noise_rule(self, rule: ScanRule) -> None:
+        self._tabs.setCurrentWidget(self._noise_tab)
+        self._noise_tab.add_suggested_rule(rule)

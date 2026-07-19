@@ -265,6 +265,50 @@
         "noise": 0,
         "duplicate_warnings": 0
       }
+    },
+    "11_广告片段_高频提示.txt": {
+      "scan": {
+        "encoding": "UTF-8",
+        "chapters": 4,
+        "noise": 0,
+        "duplicate_warnings": 0,
+        "chapter_lines": [
+          [1, "第一章 起点"],
+          [7, "第二章 回声"],
+          [12, "第三章 雨夜"],
+          [17, "第四章 归途"]
+        ]
+      },
+      "diagnostics": {
+        "title_counts": {
+          "高频重复提示语": 1
+        },
+        "suggestion_counts": {
+          "高频重复提示语": 1
+        }
+      },
+      "layout_checks": [
+        {
+          "name": "inline-noise-removal",
+          "noise_rules": [
+            {
+              "kind": "keyword",
+              "pattern": "【广告提示】",
+              "confidence": "high",
+              "action": "remove_match",
+              "description": "行内广告片段"
+            }
+          ],
+          "confirm_noise": true,
+          "contains": [
+            "她继续阅读然后抬头。",
+            "请收藏本站防走丢"
+          ],
+          "not_contains": [
+            "【广告提示】"
+          ]
+        }
+      ]
     }
   }
 }

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from models.rule_set import NoiseConfidence
+
 
 @dataclass(slots=True)
 class LayoutOptions:
@@ -30,10 +32,19 @@ class ProcessedChapter:
 
 
 @dataclass(slots=True)
+class InlineRemoval:
+    source_line_number: int
+    removed_text: str
+    confidence: NoiseConfidence
+    rule_description: str = ""
+
+
+@dataclass(slots=True)
 class ProcessedDocument:
     text: str
     lines: list[str]
     source_line_numbers: list[int | None] = field(default_factory=list)
     removed_line_numbers: set[int] = field(default_factory=set)
+    inline_removals: list[InlineRemoval] = field(default_factory=list)
     chapter_line_numbers: set[int] = field(default_factory=set)
     chapters: list[ProcessedChapter] = field(default_factory=list)

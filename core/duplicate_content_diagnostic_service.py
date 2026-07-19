@@ -45,6 +45,7 @@ class DuplicateContentDiagnosticService:
         items.extend(self._duplicate_chapters(sections, records))
         items.extend(self._exact_duplicate_paragraphs(records))
         items.extend(self._near_duplicate_paragraphs(records))
+        items.extend(self._frequent_short_lines(document, detections, sections))
         return items
 
     def _paragraph_records(
@@ -181,6 +182,8 @@ class DuplicateContentDiagnosticService:
                         line_number=group[0].line_number,
                         related_lines=[record.line_number for record in group[:20]],
                         detail=group[0].text[:180],
+                        suggested_rule_pattern=self._exact_line_pattern(group[0].text),
+                        suggested_rule_description=f"高频重复内容建议（出现 {len(group)} 次）",
                     )
                 )
             else:
@@ -199,6 +202,69 @@ class DuplicateContentDiagnosticService:
             if len(items) >= self.MAX_ITEMS_PER_KIND:
                 break
         return items
+
+    def _frequent_short_lines(
+        self,
+        document: DocumentState,
+        detections: list[DetectionItem],
+        sections: list[ChapterSection],
+    ) -> list[DiagnosticItem]:
+        """Find repeated short prompts that paragraph scoring intentionally skips."""
+        chapter_lines = {
+            item.line_number
+            for item in detections
+            if item.kind == DetectionKind.CHAPTER
+        }
+        covered_noise_lines = {
+            item.line_number
+            for item in detections
+            if item.kind == DetectionKind.NOISE
+        }
+        section_by_line: dict[int, int] = {}
+        for section_index, section in enumerate(sections):
+            for line_number in section.body_line_numbers:
+                section_by_line[line_number] = section_index
+
+        groups: dict[str, list[int]] = defaultdict(list)
+        for line_number, line in enumerate(document.lines, start=1):
+            if line_number in chapter_lines or line_number in covered_noise_lines:
+                continue
+            text = line.strip()
+            normalized = self._normalize(text)
+            if len(normalized) < 8 or len(normalized) >= self.MIN_PARAGRAPH_CHARS:
+                continue
+            groups[text].append(line_number)
+
+        items: list[DiagnosticItem] = []
+        for text, line_numbers in groups.items():
+            if len(line_numbers) < 8:
+                continue
+            spread = len({section_by_line.get(line) for line in line_numbers})
+            if len(sections) > 1 and spread < 4:
+                continue
+            if len(sections) <= 1 and len(line_numbers) < 12:
+                continue
+            items.append(
+                DiagnosticItem(
+                    category=DiagnosticCategory.DUPLICATE,
+                    severity=DiagnosticSeverity.INFO,
+                    title="高频重复提示语",
+                    message=f"同一提示语出现 {len(line_numbers)} 次，分布在约 {spread} 个章节区段。",
+                    suggestion="可生成精确整行冗余规则，保存前仍会显示完整命中预览。",
+                    line_number=line_numbers[0],
+                    related_lines=line_numbers[:20],
+                    detail=text[:180],
+                    suggested_rule_pattern=self._exact_line_pattern(text),
+                    suggested_rule_description=f"高频重复提示语建议（出现 {len(line_numbers)} 次）",
+                )
+            )
+            if len(items) >= self.MAX_ITEMS_PER_KIND:
+                break
+        return items
+
+    @staticmethod
+    def _exact_line_pattern(text: str) -> str:
+        return rf"^\s*{re.escape(text)}\s*$"
 
     def _near_duplicate_paragraphs(self, records: list[_ParagraphRecord]) -> list[DiagnosticItem]:
         candidates = [

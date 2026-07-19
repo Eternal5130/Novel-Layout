@@ -9,8 +9,9 @@ from core.cancellation import OperationCancelled
 from core.chapter_normalizer import force_prefix_numbering, normalize_chapter
 from core.text_normalizer import apply_replace_rules, normalize_line
 from models.document_state import DocumentState
-from models.processed_document import LayoutOptions, ProcessedChapter, ProcessedDocument
+from models.processed_document import InlineRemoval, LayoutOptions, ProcessedChapter, ProcessedDocument
 from models.review_item import DetectionItem, DetectionKind, DetectionStatus
+from models.rule_set import NoiseAction
 
 _CN_DIGIT_MAP = {
     '零': 0, '〇': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4,
@@ -168,8 +169,22 @@ class LayoutProcessor:
         removed_line_numbers = {
             item.line_number
             for item in detections
-            if item.kind == DetectionKind.NOISE and item.status == DetectionStatus.CONFIRMED
+            if (
+                item.kind == DetectionKind.NOISE
+                and item.status == DetectionStatus.CONFIRMED
+                and item.action == NoiseAction.REMOVE_LINE
+            )
         }
+        inline_detections = {
+            item.line_number: item
+            for item in detections
+            if (
+                item.kind == DetectionKind.NOISE
+                and item.status == DetectionStatus.CONFIRMED
+                and item.action == NoiseAction.REMOVE_MATCH
+            )
+        }
+        inline_removals: list[InlineRemoval] = []
 
         formatted_lines: list[str] = []
         source_line_numbers: list[int | None] = []
@@ -193,6 +208,19 @@ class LayoutProcessor:
                     progress_cb(line_number, total_lines)
             if line_number in removed_line_numbers:
                 continue
+
+            inline_detection = inline_detections.get(line_number)
+            if inline_detection is not None:
+                raw_line, removed_matches = self._remove_noise_matches(raw_line, inline_detection)
+                inline_removals.extend(
+                    InlineRemoval(
+                        source_line_number=line_number,
+                        removed_text=removed_text,
+                        confidence=inline_detection.confidence,
+                        rule_description=inline_detection.rule_description,
+                    )
+                    for removed_text in removed_matches
+                )
 
             is_chapter_line = line_number in chapter_line_numbers
             if need_normalize:
@@ -274,6 +302,7 @@ class LayoutProcessor:
             lines=formatted_lines,
             source_line_numbers=source_line_numbers,
             removed_line_numbers=removed_line_numbers,
+            inline_removals=inline_removals,
             chapter_line_numbers=chapter_line_numbers,
         )
         processed.chapters = self._build_chapter_list(
@@ -282,6 +311,25 @@ class LayoutProcessor:
             chapter_line_numbers,
         )
         return processed
+
+    @staticmethod
+    def _remove_noise_matches(raw_line: str, detection: DetectionItem) -> tuple[str, list[str]]:
+        pattern = re.escape(detection.rule_pattern) if detection.rule_kind == "keyword" else detection.rule_pattern
+        if not pattern:
+            return raw_line, []
+        try:
+            compiled = re.compile(pattern, re.IGNORECASE)
+        except re.error:
+            return raw_line, []
+
+        # Scanning is performed on stripped lines. Applying the same rule to the
+        # stripped source keeps anchored rules consistent; layout strips outer
+        # whitespace later in the pipeline as well.
+        candidate = raw_line.strip()
+        matches = [match.group(0) for match in compiled.finditer(candidate) if match.group(0)]
+        if not matches:
+            return raw_line, []
+        return compiled.sub("", candidate), matches
 
     @staticmethod
     def _renumber_title(title: str, seq: int) -> str:

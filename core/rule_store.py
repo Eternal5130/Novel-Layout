@@ -3,7 +3,15 @@ from __future__ import annotations
 import json
 
 from core.app_paths import user_data_path
-from models.rule_set import ReplaceRule, RuleSet, ScanRule
+from models.rule_set import (
+    NoiseAction,
+    NoiseConfidence,
+    ReplaceRule,
+    RuleSet,
+    ScanRule,
+    coerce_noise_action,
+    coerce_noise_confidence,
+)
 
 _RULES_PATH = user_data_path("rules.json")
 
@@ -55,6 +63,13 @@ _DEFAULT_CHAPTER_RULES: list[dict] = [
 _DEFAULT_NOISE_RULES: list[dict] = [
     {
         "kind": "regex",
+        "pattern": r"https?://",
+        "enabled": True,
+        "built_in": True,
+        "description": "HTTP/HTTPS 网址",
+    },
+    {
+        "kind": "regex",
         "pattern": r"\bwww\.",
         "enabled": True,
         "built_in": True,
@@ -63,6 +78,14 @@ _DEFAULT_NOISE_RULES: list[dict] = [
 ]
 
 _DEFAULT_REPLACE_RULES: list[dict] = [
+    # --- 重复符号压缩 ---
+    {
+        "pattern": r"([~～])\1{3,}",
+        "replacement": r"\1\1\1",
+        "enabled": False,
+        "built_in": True,
+        "description": "连续 4 个以上波浪号压缩为 3 个（默认关闭）",
+    },
     # --- 分隔符修正 ---
     {
         "pattern": r"(?<![！？。…])---+(?![！？。…])",
@@ -124,17 +147,23 @@ def _rule_from_dict(d: dict) -> ScanRule:
         enabled=d.get("enabled", True),
         built_in=d.get("built_in", False),
         description=d.get("description", ""),
+        confidence=d.get("confidence", NoiseConfidence.MEDIUM.value),
+        action=d.get("action", NoiseAction.REMOVE_LINE.value),
     )
 
 
-def _rule_to_dict(rule: ScanRule) -> dict:
-    return {
+def _rule_to_dict(rule: ScanRule, *, include_noise_settings: bool = False) -> dict:
+    data = {
         "kind": rule.kind,
         "pattern": rule.pattern,
         "enabled": rule.enabled,
         "built_in": rule.built_in,
         "description": rule.description,
     }
+    if include_noise_settings:
+        data["confidence"] = coerce_noise_confidence(rule.confidence).value
+        data["action"] = coerce_noise_action(rule.action).value
+    return data
 
 
 def _replace_rule_from_dict(d: dict) -> ReplaceRule:
@@ -188,7 +217,7 @@ class RuleStore:
     def save(self, rule_set: RuleSet) -> None:
         data = {
             "chapter_rules": [_rule_to_dict(r) for r in rule_set.chapter_rules],
-            "noise_rules": [_rule_to_dict(r) for r in rule_set.noise_rules],
+            "noise_rules": [_rule_to_dict(r, include_noise_settings=True) for r in rule_set.noise_rules],
             "replace_rules": [_replace_rule_to_dict(r) for r in rule_set.replace_rules],
         }
         _RULES_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")

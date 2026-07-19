@@ -19,11 +19,13 @@ from core.epub_reader import EpubReader
 from core.layout_processor import LayoutProcessor
 from core.noise_scan_service import NoiseScanService
 from core.rule_diagnostic_service import RuleDiagnosticService
-from core.rule_store import RuleStore
+from core.rule_store import RuleStore, _rule_from_dict, _rule_to_dict
+from core.text_normalizer import apply_replace_rules
 from core.txt_reader import TxtReader
 from models.diagnostic_item import DiagnosticItem
 from models.processed_document import LayoutOptions
 from models.review_item import DetectionItem, DetectionKind, DetectionStatus
+from models.rule_set import NoiseAction, NoiseConfidence, ReplaceRule, ScanRule
 
 SAMPLES_DIR = ROOT / "samples"
 EXPECTED_RESULTS_PATH = SAMPLES_DIR / "expected_results.json"
@@ -40,6 +42,32 @@ def parse_args() -> argparse.Namespace:
         help="Only run files whose names contain this text. Can be used multiple times.",
     )
     return parser.parse_args()
+
+
+def validate_rule_metadata_compatibility() -> list[str]:
+    issues: list[str] = []
+    rule = ScanRule(
+        kind="keyword",
+        pattern="广告",
+        confidence="high",
+        action="remove_match",
+    )
+    payload = _rule_to_dict(rule, include_noise_settings=True)
+    loaded = _rule_from_dict(payload)
+    if loaded.confidence != NoiseConfidence.HIGH:
+        issues.append(f"confidence metadata round-trip failed: {loaded.confidence!r}")
+    if loaded.action != NoiseAction.REMOVE_MATCH:
+        issues.append(f"action metadata round-trip failed: {loaded.action!r}")
+
+    wave_rule = ReplaceRule(
+        pattern=r"([~～])\1{3,}",
+        replacement=r"\1\1\1",
+        enabled=True,
+    )
+    compressed = apply_replace_rules("尾音~~~~~~~~，全角～～～～～", [wave_rule])
+    if compressed != "尾音~~~，全角～～～":
+        issues.append(f"wave compression failed: {compressed!r}")
+    return issues
 
 
 def load_expected_results() -> dict[str, dict]:
@@ -162,6 +190,17 @@ def validate_diagnostics(
                 f"diagnostic '{title}' expected {expected_count} occurrence(s) but got {actual_count}"
             )
 
+    for title, expected_count in expected_diagnostics.get("suggestion_counts", {}).items():
+        actual_count = sum(
+            1
+            for finding in findings
+            if finding.title == title and finding.suggested_rule_pattern
+        )
+        if actual_count != expected_count:
+            issues.append(
+                f"diagnostic '{title}' expected {expected_count} rule suggestion(s) but got {actual_count}"
+            )
+
     for title in expected_diagnostics.get("absent_titles", []):
         if title in title_counts:
             issues.append(f"diagnostic '{title}' should be absent but appeared {title_counts[title]} time(s)")
@@ -183,7 +222,24 @@ def run_layout_check(
     processor: LayoutProcessor,
 ) -> list[str]:
     issues: list[str] = []
-    detections = clone_detections(chapters) + clone_detections(noise)
+    layout_noise = noise
+    if "noise_rules" in check:
+        custom_rules: list[ScanRule] = []
+        for raw_rule in check["noise_rules"]:
+            custom_rules.append(
+                ScanRule(
+                    kind=raw_rule.get("kind", "regex"),
+                    pattern=raw_rule.get("pattern", ""),
+                    enabled=raw_rule.get("enabled", True),
+                    built_in=False,
+                    description=raw_rule.get("description", ""),
+                    confidence=NoiseConfidence(raw_rule.get("confidence", NoiseConfidence.MEDIUM.value)),
+                    action=NoiseAction(raw_rule.get("action", NoiseAction.REMOVE_LINE.value)),
+                )
+            )
+        layout_noise = NoiseScanService(custom_rules).detect(document)
+
+    detections = clone_detections(chapters) + clone_detections(layout_noise)
 
     if check.get("confirm_noise"):
         for item in detections:
@@ -226,6 +282,14 @@ def run_layout_check(
 
 def main() -> int:
     args = parse_args()
+    metadata_issues = validate_rule_metadata_compatibility()
+    if metadata_issues:
+        print("[FAIL] rule metadata compatibility")
+        for issue in metadata_issues:
+            print(f"  - {issue}")
+        return 1
+    print("[PASS] rule metadata compatibility")
+
     expected_results = load_expected_results()
     rule_set = RuleStore().load()
 

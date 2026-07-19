@@ -3,6 +3,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 
+from models.rule_set import (
+    NoiseAction,
+    NoiseConfidence,
+    coerce_noise_action,
+    coerce_noise_confidence,
+)
+
 
 class DetectionKind(str, Enum):
     CHAPTER = "chapter"
@@ -41,3 +48,9 @@ class DetectionItem:
     rule_pattern: str = ""
     rule_description: str = ""
     matched_text: str = ""
+    confidence: NoiseConfidence = NoiseConfidence.MEDIUM
+    action: NoiseAction = NoiseAction.REMOVE_LINE
+
+    def __post_init__(self) -> None:
+        self.confidence = coerce_noise_confidence(self.confidence)
+        self.action = coerce_noise_action(self.action)

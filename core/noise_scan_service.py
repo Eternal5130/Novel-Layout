@@ -106,6 +106,8 @@ class NoiseScanService:
                 rule_pattern=compiled.rule.pattern,
                 rule_description=compiled.rule.description,
                 matched_text=match.group(0),
+                confidence=compiled.rule.confidence,
+                action=compiled.rule.action,
             )
         return None
 

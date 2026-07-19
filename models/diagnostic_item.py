@@ -42,3 +42,5 @@ class DiagnosticItem:
     line_number: int | None = None
     related_lines: list[int] = field(default_factory=list)
     detail: str = ""
+    suggested_rule_pattern: str = ""
+    suggested_rule_description: str = ""

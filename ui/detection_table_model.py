@@ -4,14 +4,14 @@ from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSortFilterProxyMod
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QStyledItemDelegate, QStyleOptionViewItem
 
-from models.review_item import DetectionItem
+from models.review_item import DetectionItem, DetectionKind
 from ui import tokens
 
 _WARN_BG = QColor(tokens.WARN_BG)
 
 
 class DetectionTableModel(QAbstractTableModel):
-    HEADERS = ("类型", "状态", "内容预览")
+    HEADERS = ("类型", "状态", "可信度", "内容预览")
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -46,13 +46,15 @@ class DetectionTableModel(QAbstractTableModel):
             if column == 1:
                 return detection.status.label
             if column == 2:
+                return detection.confidence.label if detection.kind == DetectionKind.NOISE else ""
+            if column == 3:
                 return ("⚠ " + detection.text) if has_warn else detection.text
 
         if role == Qt.BackgroundRole and has_warn:
             return _WARN_BG
 
         if role == Qt.TextAlignmentRole:
-            if column in (0, 1):
+            if column in (0, 1, 2):
                 return int(Qt.AlignCenter)
             return int(Qt.AlignLeft | Qt.AlignVCenter)
 
@@ -64,6 +66,9 @@ class DetectionTableModel(QAbstractTableModel):
                 parts.append(f"说明：{detection.rule_description}")
             if detection.matched_text:
                 parts.append(f"命中片段：{detection.matched_text}")
+            if detection.kind == DetectionKind.NOISE:
+                parts.append(f"可信度：{detection.confidence.label}")
+                parts.append(f"处理方式：{detection.action.label}")
             return "\n".join(parts)
 
         return None
@@ -95,6 +100,7 @@ class DetectionFilterProxyModel(QSortFilterProxyModel):
         self._query = ""
         self._kind_filter: str | None = None
         self._status_filter: str | None = None
+        self._confidence_filter: str | None = None
         self._dup_only: bool = False
         self.setFilterCaseSensitivity(Qt.CaseInsensitive)
 
@@ -117,6 +123,12 @@ class DetectionFilterProxyModel(QSortFilterProxyModel):
         self._status_filter = status
         self.invalidateFilter()
 
+    def set_confidence_filter(self, confidence: str | None) -> None:
+        if confidence == self._confidence_filter:
+            return
+        self._confidence_filter = confidence
+        self.invalidateFilter()
+
     def set_dup_only(self, enabled: bool) -> None:
         if enabled == self._dup_only:
             return
@@ -137,6 +149,10 @@ class DetectionFilterProxyModel(QSortFilterProxyModel):
 
         if self._status_filter is not None and detection.status.value != self._status_filter:
             return False
+
+        if self._confidence_filter is not None:
+            if detection.kind != DetectionKind.NOISE or detection.confidence.value != self._confidence_filter:
+                return False
 
         if self._dup_only and "⚠" not in detection.reason:
             return False

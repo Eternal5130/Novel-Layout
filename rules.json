@@ -49,21 +49,27 @@
       "pattern": "https?://",
       "enabled": true,
       "built_in": false,
-      "description": "HTTP/HTTPS 网址"
+      "description": "HTTP/HTTPS 网址",
+      "confidence": "medium",
+      "action": "remove_line"
     },
     {
       "kind": "regex",
       "pattern": "\\bwww\\.",
       "enabled": true,
       "built_in": false,
-      "description": "www. 开头网址"
+      "description": "www. 开头网址",
+      "confidence": "medium",
+      "action": "remove_line"
     },
     {
       "kind": "regex",
       "pattern": "[^\\u4e00-\\u9fa5a-zA-Z0-9\\s\\u3000-\\u303F\\uFF00-\\uFFEF\\u0020-\\u007E]",
       "enabled": false,
       "built_in": false,
-      "description": "特殊符号"
+      "description": "特殊符号",
+      "confidence": "low",
+      "action": "remove_line"
     }
   ],
   "replace_rules": [
@@ -103,18 +109,25 @@
       "description": "三个以上省略号字符 → 标准双省略号"
     },
     {
+      "pattern": "([~～])\\1{3,}",
+      "replacement": "\\1\\1\\1",
+      "enabled": false,
+      "built_in": false,
+      "description": "连续 4 个以上波浪号压缩为 3 个（默认关闭）"
+    },
+    {
       "pattern": "\"([^\"]*?)\"",
       "replacement": "“\\1”",
       "enabled": false,
       "built_in": false,
-      "description": "直双引号 \"...\" → 中文弯引号 “...”（默认关闭，需确认文本引号配对正确）"
+      "description": "直双引号 \"...\" → 中文弯引号 “...”"
     },
     {
       "pattern": "'([^']*?)'",
       "replacement": "‘\\1’",
       "enabled": false,
       "built_in": false,
-      "description": "直单引号 '...' → 中文弯引号 ‘...’（默认关闭）"
+      "description": "直单引号 '...' → 中文弯引号 ‘...’"
     }
   ]
 }
