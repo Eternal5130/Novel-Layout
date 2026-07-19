@@ -532,6 +532,21 @@ python -m PyInstaller novel_layout.spec
 
 并排除了部分与当前项目无关的大型依赖，以减小体积。
 
+## 测试
+
+单元测试使用 `pytest`，开发环境先安装测试依赖：
+
+```powershell
+.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.venv\Scripts\python.exe -m pytest
+```
+
+样例回归继续用于验证默认规则和完整文本处理链路：
+
+```powershell
+.venv\Scripts\python.exe scripts/run_sample_regression.py
+```
+
 ## 说明
 
 - 当前输出格式为 `TXT`，不会直接导出 `EPUB`

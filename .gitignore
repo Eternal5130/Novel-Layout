@@ -11,6 +11,8 @@ ENV/
 
 # Test, type-check, and coverage caches
 .pytest_cache/
+.pytest-temp/
+tests/.pytest-tmp/
 .mypy_cache/
 .ruff_cache/
 .coverage

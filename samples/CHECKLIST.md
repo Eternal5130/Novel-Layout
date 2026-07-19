@@ -10,7 +10,8 @@
 .\.venv\Scripts\python.exe scripts\run_sample_regression.py
 ```
 
-如果你想直接双击运行，可以使用根目录的 `回归检查.bat`。
+如果你想直接双击运行，可以使用根目录的 `回归检查.bat`，菜单中可以选择
+pytest 单元/UI 测试、样例回归检查，或依次运行两者。
 
 脚本会读取当前 `rules.json`，自动跑 `samples/expected_results.json` 里登记的样例，并比对：
 
