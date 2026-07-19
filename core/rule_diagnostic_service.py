@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import defaultdict
 import re
 
+from core.safe_regex import RegexSafetyError, compile_pattern
 from models.diagnostic_item import DiagnosticCategory, DiagnosticItem, DiagnosticSeverity
 from models.document_state import DocumentState
 from models.review_item import DetectionItem, DetectionKind
@@ -35,8 +36,8 @@ class RuleDiagnosticService:
             if not rule.enabled or rule.kind != "regex" or not rule.pattern:
                 continue
             try:
-                re.compile(rule.pattern, re.IGNORECASE)
-            except re.error as exc:
+                compile_pattern(rule.pattern, re.IGNORECASE)
+            except RegexSafetyError as exc:
                 items.append(
                     DiagnosticItem(
                         category=DiagnosticCategory.RULE,
@@ -55,8 +56,8 @@ class RuleDiagnosticService:
             if not rule.enabled or not rule.pattern:
                 continue
             try:
-                re.compile(rule.pattern, re.IGNORECASE)
-            except re.error as exc:
+                compile_pattern(rule.pattern, re.IGNORECASE)
+            except RegexSafetyError as exc:
                 items.append(
                     DiagnosticItem(
                         category=DiagnosticCategory.RULE,
@@ -213,8 +214,8 @@ class RuleDiagnosticService:
             if not rule.enabled or not rule.pattern:
                 continue
             try:
-                compiled = re.compile(rule.pattern, re.IGNORECASE)
-            except re.error:
+                compiled = compile_pattern(rule.pattern, re.IGNORECASE)
+            except RegexSafetyError:
                 continue
 
             changed_lines: list[int] = []

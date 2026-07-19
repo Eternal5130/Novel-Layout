@@ -5,6 +5,7 @@ from typing import Callable
 import re
 
 from core.cancellation import OperationCancelled
+from core.safe_regex import RegexSafetyError, compile_keyword, compile_pattern
 from models.review_item import DetectionItem, DetectionKind
 from models.document_state import DocumentState
 from models.rule_set import ScanRule
@@ -34,23 +35,26 @@ class ChapterScanService:
             if not rule.enabled or not rule.pattern:
                 continue
             if rule.kind == "keyword":
-                patterns.append(
-                    _CompiledScanRule(
-                        pattern=re.compile(re.escape(rule.pattern), re.IGNORECASE),
-                        index=index,
-                        rule=rule,
-                    )
-                )
-            else:
                 try:
                     patterns.append(
                         _CompiledScanRule(
-                            pattern=re.compile(rule.pattern, re.IGNORECASE),
+                            pattern=compile_keyword(rule.pattern, re.IGNORECASE),
                             index=index,
                             rule=rule,
                         )
                     )
-                except re.error:
+                except RegexSafetyError:
+                    pass
+            else:
+                try:
+                    patterns.append(
+                        _CompiledScanRule(
+                            pattern=compile_pattern(rule.pattern, re.IGNORECASE),
+                            index=index,
+                            rule=rule,
+                        )
+                    )
+                except RegexSafetyError:
                     pass
         return patterns
 
@@ -61,8 +65,11 @@ class ChapterScanService:
         progress_cb: Callable[[int, int], None] | None = None,
         should_cancel: Callable[[], bool] | None = None,
     ) -> list[DetectionItem]:
-        if hints is not None:
-            return hints
+        hints_by_line = {
+            item.line_number: item
+            for item in (hints or [])
+            if 1 <= item.line_number <= len(document.lines)
+        }
         results: list[DetectionItem] = []
         total = len(document.lines)
         for line_number, line in enumerate(document.lines, start=1):
@@ -71,7 +78,7 @@ class ChapterScanService:
                     raise OperationCancelled
                 if progress_cb is not None:
                     progress_cb(line_number, total)
-            item = self.detect_line(line_number, line)
+            item = hints_by_line.get(line_number) or self.detect_line(line_number, line)
             if item is not None:
                 results.append(item)
         return results

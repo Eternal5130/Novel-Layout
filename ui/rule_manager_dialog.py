@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from models.rule_set import NoiseAction, NoiseConfidence, ReplaceRule, RuleSet, ScanRule
+from core.safe_regex import RegexSafetyError, compile_keyword, compile_pattern
 from ui import tokens
 
 _PREVIEW_LIMIT = 50
@@ -147,9 +148,12 @@ class _EditRuleDialog(QDialog):
             return
         kind = self._kind_combo.currentData()
         try:
-            regex = re.escape(pattern_text) if kind == "keyword" else pattern_text
-            compiled = re.compile(regex, re.IGNORECASE)
-        except re.error as exc:
+            compiled = (
+                compile_keyword(pattern_text, re.IGNORECASE)
+                if kind == "keyword"
+                else compile_pattern(pattern_text, re.IGNORECASE)
+            )
+        except RegexSafetyError as exc:
             self._preview_status.setStyleSheet(f"color: {_ERROR_COLOR};")
             self._preview_status.setText(f"正则编译失败：{exc}")
             self._preview_box.setPlainText("")
@@ -189,6 +193,12 @@ class _EditRuleDialog(QDialog):
         if not self._pattern_edit.text().strip():
             QMessageBox.warning(self, "提示", "规则内容不能为空。")
             return
+        if self._kind_combo.currentData() == "regex":
+            try:
+                compile_pattern(self._pattern_edit.text().strip(), re.IGNORECASE)
+            except RegexSafetyError as exc:
+                QMessageBox.warning(self, "正则不安全", str(exc))
+                return
         self.accept()
 
     def get_rule(self, original: ScanRule | None = None) -> ScanRule:
@@ -527,8 +537,8 @@ class _EditReplaceRuleDialog(QDialog):
             self._preview_box.setPlainText("")
             return
         try:
-            compiled = re.compile(pattern_text, re.IGNORECASE)
-        except re.error as exc:
+            compiled = compile_pattern(pattern_text, re.IGNORECASE)
+        except RegexSafetyError as exc:
             self._preview_status.setStyleSheet(f"color: {_ERROR_COLOR};")
             self._preview_status.setText(f"正则编译失败：{exc}")
             self._preview_box.setPlainText("")
@@ -562,6 +572,11 @@ class _EditReplaceRuleDialog(QDialog):
     def _on_accept(self) -> None:
         if not self._pattern_edit.text().strip():
             QMessageBox.warning(self, "提示", "匹配正则不能为空。")
+            return
+        try:
+            compile_pattern(self._pattern_edit.text().strip(), re.IGNORECASE)
+        except RegexSafetyError as exc:
+            QMessageBox.warning(self, "正则不安全", str(exc))
             return
         self.accept()
 

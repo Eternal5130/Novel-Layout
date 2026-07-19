@@ -5,6 +5,7 @@ from typing import Callable
 import re
 
 from core.cancellation import OperationCancelled
+from core.safe_regex import RegexSafetyError, compile_keyword, compile_pattern
 from models.review_item import DetectionItem, DetectionKind
 from models.document_state import DocumentState
 from models.rule_set import ScanRule
@@ -48,23 +49,26 @@ class NoiseScanService:
             if not rule.enabled or not rule.pattern:
                 continue
             if rule.kind == "keyword":
-                patterns.append(
-                    _CompiledScanRule(
-                        pattern=re.compile(re.escape(rule.pattern), re.IGNORECASE),
-                        index=index,
-                        rule=rule,
-                    )
-                )
-            else:
                 try:
                     patterns.append(
                         _CompiledScanRule(
-                            pattern=re.compile(rule.pattern, re.IGNORECASE),
+                            pattern=compile_keyword(rule.pattern, re.IGNORECASE),
                             index=index,
                             rule=rule,
                         )
                     )
-                except re.error:
+                except RegexSafetyError:
+                    pass
+            else:
+                try:
+                    patterns.append(
+                        _CompiledScanRule(
+                            pattern=compile_pattern(rule.pattern, re.IGNORECASE),
+                            index=index,
+                            rule=rule,
+                        )
+                    )
+                except RegexSafetyError:
                     pass
         return patterns
 
@@ -82,34 +86,40 @@ class NoiseScanService:
                     raise OperationCancelled
                 if progress_cb is not None:
                     progress_cb(line_number, total)
-            item = self.detect_line(line_number, line)
-            if item is not None:
-                results.append(item)
+            results.extend(self.detect_line_all(line_number, line))
         return results
 
     def detect_line(self, line_number: int, text: str) -> DetectionItem | None:
-        """Scan a single line; mirrors detect() so incremental edits match a full scan."""
+        """Return the first hit for compatibility; new code should use detect_line_all()."""
+        items = self.detect_line_all(line_number, text)
+        return items[0] if items else None
+
+    def detect_line_all(self, line_number: int, text: str) -> list[DetectionItem]:
+        """Return every rule hit on a line in configured rule order."""
         stripped = text.strip()
         if not stripped:
-            return None
+            return []
+        results: list[DetectionItem] = []
         for compiled in self._patterns:
             match = compiled.pattern.search(stripped)
             if not match:
                 continue
-            return DetectionItem(
-                kind=DetectionKind.NOISE,
-                line_number=line_number,
-                text=stripped,
-                reason=self._match_reason(compiled),
-                rule_index=compiled.index,
-                rule_kind=compiled.rule.kind,
-                rule_pattern=compiled.rule.pattern,
-                rule_description=compiled.rule.description,
-                matched_text=match.group(0),
-                confidence=compiled.rule.confidence,
-                action=compiled.rule.action,
+            results.append(
+                DetectionItem(
+                    kind=DetectionKind.NOISE,
+                    line_number=line_number,
+                    text=stripped,
+                    reason=self._match_reason(compiled),
+                    rule_index=compiled.index,
+                    rule_kind=compiled.rule.kind,
+                    rule_pattern=compiled.rule.pattern,
+                    rule_description=compiled.rule.description,
+                    matched_text=match.group(0),
+                    confidence=compiled.rule.confidence,
+                    action=compiled.rule.action,
+                )
             )
-        return None
+        return results
 
     @staticmethod
     def _match_reason(compiled: _CompiledScanRule) -> str:

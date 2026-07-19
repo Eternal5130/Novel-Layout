@@ -18,6 +18,7 @@ from core.cancellation import OperationCancelled
 from core.chapter_scan_service import ChapterScanService
 from core.chapter_structure_diagnostic_service import ChapterStructureDiagnosticService
 from core.duplicate_content_diagnostic_service import DuplicateContentDiagnosticService
+from core.epub_reader import EpubReader
 from core.layout_processor import LayoutProcessor
 from core.noise_scan_service import NoiseScanService
 from core.rule_diagnostic_service import RuleDiagnosticService
@@ -65,8 +66,16 @@ class ScanTask(QRunnable):
         progress_cb = self.signals.progress.emit
         try:
             document = self.document
+            chapter_hints = self.chapter_hints
             if self.source_path is not None:
-                document = TxtReader().read(self.source_path)
+                if self.source_path.suffix.lower() == ".epub":
+                    document, chapter_hints = EpubReader().read(
+                        self.source_path,
+                        progress_cb=progress_cb,
+                        should_cancel=should_cancel,
+                    )
+                else:
+                    document = TxtReader().read(self.source_path)
             if document is None:
                 raise ValueError("没有可扫描的文档。")
 
@@ -75,7 +84,7 @@ class ScanTask(QRunnable):
                 detections.extend(
                     ChapterScanService(self.chapter_rules).detect(
                         document,
-                        hints=self.chapter_hints,
+                        hints=chapter_hints,
                         progress_cb=progress_cb,
                         should_cancel=should_cancel,
                     )

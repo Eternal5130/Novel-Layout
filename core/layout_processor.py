@@ -7,7 +7,12 @@ import opencc
 
 from core.cancellation import OperationCancelled
 from core.chapter_normalizer import force_prefix_numbering, normalize_chapter
-from core.text_normalizer import apply_replace_rules, normalize_line
+from core.safe_regex import RegexSafetyError, compile_keyword, compile_pattern
+from core.text_normalizer import (
+    apply_compiled_replace_rules,
+    compile_replace_rules,
+    normalize_line,
+)
 from models.document_state import DocumentState
 from models.processed_document import InlineRemoval, LayoutOptions, ProcessedChapter, ProcessedDocument
 from models.review_item import DetectionItem, DetectionKind, DetectionStatus
@@ -175,16 +180,17 @@ class LayoutProcessor:
                 and item.action == NoiseAction.REMOVE_LINE
             )
         }
-        inline_detections = {
-            item.line_number: item
-            for item in detections
+        inline_detections: dict[int, list[DetectionItem]] = {}
+        for item in detections:
             if (
                 item.kind == DetectionKind.NOISE
                 and item.status == DetectionStatus.CONFIRMED
                 and item.action == NoiseAction.REMOVE_MATCH
-            )
-        }
+            ):
+                inline_detections.setdefault(item.line_number, []).append(item)
         inline_removals: list[InlineRemoval] = []
+        inline_pattern_cache: dict[tuple[str, str], re.Pattern | None] = {}
+        compiled_replace_rules = compile_replace_rules(replace_rules or [])
 
         formatted_lines: list[str] = []
         source_line_numbers: list[int | None] = []
@@ -209,9 +215,12 @@ class LayoutProcessor:
             if line_number in removed_line_numbers:
                 continue
 
-            inline_detection = inline_detections.get(line_number)
-            if inline_detection is not None:
-                raw_line, removed_matches = self._remove_noise_matches(raw_line, inline_detection)
+            for inline_detection in inline_detections.get(line_number, []):
+                raw_line, removed_matches = self._remove_noise_matches(
+                    raw_line,
+                    inline_detection,
+                    inline_pattern_cache,
+                )
                 inline_removals.extend(
                     InlineRemoval(
                         source_line_number=line_number,
@@ -234,8 +243,8 @@ class LayoutProcessor:
                     remove_cjk_spaces=options.remove_cjk_spaces and not is_chapter_line,
                 )
 
-            if replace_rules:
-                raw_line = apply_replace_rules(raw_line, replace_rules)
+            if compiled_replace_rules:
+                raw_line = apply_compiled_replace_rules(raw_line, compiled_replace_rules)
 
             stripped = raw_line.strip()
             if is_chapter_line and stripped:
@@ -313,13 +322,25 @@ class LayoutProcessor:
         return processed
 
     @staticmethod
-    def _remove_noise_matches(raw_line: str, detection: DetectionItem) -> tuple[str, list[str]]:
-        pattern = re.escape(detection.rule_pattern) if detection.rule_kind == "keyword" else detection.rule_pattern
-        if not pattern:
+    def _remove_noise_matches(
+        raw_line: str,
+        detection: DetectionItem,
+        pattern_cache: dict[tuple[str, str], re.Pattern | None],
+    ) -> tuple[str, list[str]]:
+        if not detection.rule_pattern:
             return raw_line, []
-        try:
-            compiled = re.compile(pattern, re.IGNORECASE)
-        except re.error:
+        key = (detection.rule_kind, detection.rule_pattern)
+        if key not in pattern_cache:
+            try:
+                pattern_cache[key] = (
+                    compile_keyword(detection.rule_pattern, re.IGNORECASE)
+                    if detection.rule_kind == "keyword"
+                    else compile_pattern(detection.rule_pattern, re.IGNORECASE)
+                )
+            except (RegexSafetyError, re.error):
+                pattern_cache[key] = None
+        compiled = pattern_cache[key]
+        if compiled is None:
             return raw_line, []
 
         # Scanning is performed on stripped lines. Applying the same rule to the

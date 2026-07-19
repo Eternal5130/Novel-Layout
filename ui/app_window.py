@@ -56,7 +56,6 @@ from PySide6.QtWidgets import (
 from core.chapter_dedup_service import annotate_duplicates
 from core.chapter_scan_service import ChapterScanService
 from core.editor_service import ChapterSection, EditorService
-from core.epub_reader import EpubReader
 from core.noise_scan_service import NoiseScanService
 from core.rule_store import RuleStore
 from core.settings_store import SettingsStore
@@ -359,6 +358,8 @@ class AppWindow(QMainWindow):
         self.pending_count = 0
         self.undo_stack: list[EditOperation] = []
         self.redo_stack: list[EditOperation] = []
+        self._max_history_entries = 30
+        self._history_character_budget = 20_000_000
         self.current_paragraph_line: int | None = None
 
         self.processed_document: ProcessedDocument | None = None
@@ -1002,6 +1003,7 @@ class AppWindow(QMainWindow):
         self.detection_kind_combo.addItem("章节", "chapter")
         self.detection_kind_combo.addItem("冗余", "noise")
         self.detection_kind_combo.setStyleSheet(_FILTER_COMBO_STYLE)
+        self.detection_kind_combo.setFixedWidth(92)
         self.detection_kind_combo.currentIndexChanged.connect(self._apply_detection_filter)
         filter_row.addWidget(self.detection_kind_combo, 1)
 
@@ -1012,16 +1014,18 @@ class AppWindow(QMainWindow):
         self.detection_status_combo.addItem("已确认", "confirmed")
         self.detection_status_combo.addItem("已忽略", "ignored")
         self.detection_status_combo.setStyleSheet(_FILTER_COMBO_STYLE)
+        self.detection_status_combo.setFixedWidth(92)
         self.detection_status_combo.currentIndexChanged.connect(self._apply_detection_filter)
         filter_row.addWidget(self.detection_status_combo, 1)
 
         self.detection_confidence_combo = QComboBox(self)
         self.detection_confidence_combo.setToolTip("按冗余识别结果的可信度筛选")
-        self.detection_confidence_combo.addItem("全部可信度", None)
-        self.detection_confidence_combo.addItem("高可信度", "high")
-        self.detection_confidence_combo.addItem("中可信度", "medium")
-        self.detection_confidence_combo.addItem("低可信度", "low")
+        self.detection_confidence_combo.addItem("全部", None)
+        self.detection_confidence_combo.addItem("高", "high")
+        self.detection_confidence_combo.addItem("中", "medium")
+        self.detection_confidence_combo.addItem("低", "low")
         self.detection_confidence_combo.setStyleSheet(_FILTER_COMBO_STYLE)
+        self.detection_confidence_combo.setFixedWidth(70)
         self.detection_confidence_combo.currentIndexChanged.connect(self._apply_detection_filter)
         filter_row.addWidget(self.detection_confidence_combo, 1)
 
@@ -1315,29 +1319,7 @@ class AppWindow(QMainWindow):
         self.source_focus_line = 1
         self.result_focus_source_line = 1
 
-        if p.suffix.lower() == ".epub":
-            self._set_busy(True, "正在读取 EPUB，请稍候...")
-            self._show_placeholder_previews("正在读取 EPUB，请稍候...")
-            self._clear_result_outline("正在读取 EPUB，请稍候...")
-            self.processed_document = None
-            try:
-                document, chapter_hints = EpubReader().read(p)
-            except Exception as exc:
-                self._set_busy(False, "")
-                QMessageBox.critical(self, "读取失败", f"无法读取 EPUB 文件：{exc}")
-                return
-            self.pending_scan_focus_line = 1
-            task = ScanTask(
-                document=document,
-                detect_chapter=self.detect_chapter_checkbox.isChecked(),
-                detect_noise=self.detect_ads_checkbox.isChecked(),
-                chapter_hints=chapter_hints if self.detect_chapter_checkbox.isChecked() else None,
-                chapter_rules=self.rule_set.chapter_rules,
-                noise_rules=self.rule_set.noise_rules,
-            )
-            self._start_task(task, self._handle_scan_finished, self._handle_task_error)
-        else:
-            self._start_scan_task(source_path=p, focus_line=1)
+        self._start_scan_task(source_path=p, focus_line=1)
 
     def refresh_detection_results(self) -> None:
         if self._busy:
@@ -2993,6 +2975,7 @@ class AppWindow(QMainWindow):
                 detections=[replace(item) for item in self.detections],
             )
         )
+        self._trim_history(self.redo_stack)
         self.document_state = operation.document
         self.detections = operation.detections
         self.processed_document = None
@@ -3016,11 +2999,25 @@ class AppWindow(QMainWindow):
                 detections=[replace(item) for item in self.detections],
             )
         )
+        self._trim_history(self.undo_stack)
         self.document_state = operation.document
         self.detections = operation.detections
         self.processed_document = None
         self._refresh_after_local_edit(operation.focus_line)
         self._update_undo_redo_controls()
+
+    def _trim_history(self, stack: list[EditOperation]) -> None:
+        if not stack:
+            return
+        document_chars = sum(len(line) + 1 for line in stack[-1].document.lines)
+        memory_limited_entries = max(
+            1,
+            self._history_character_budget // max(1, document_chars),
+        )
+        limit = min(self._max_history_entries, memory_limited_entries)
+        overflow = len(stack) - limit
+        if overflow > 0:
+            del stack[:overflow]
 
     def _update_undo_redo_controls(self) -> None:
         """Refresh undo/redo toolbar-action enablement (text stays fixed)."""
@@ -3122,6 +3119,7 @@ class AppWindow(QMainWindow):
                 detections=[replace(item) for item in self.detections],
             )
         )
+        self._trim_history(self.undo_stack)
         self.redo_stack.clear()
         self._update_undo_redo_controls()
         self.document_state = new_document
@@ -3147,6 +3145,7 @@ class AppWindow(QMainWindow):
                 detections=[replace(item) for item in self.detections],
             )
         )
+        self._trim_history(self.undo_stack)
         self.redo_stack.clear()
         self._update_undo_redo_controls()
         # A pure content edit (update, line not a chapter title before or after)
@@ -3203,8 +3202,8 @@ class AppWindow(QMainWindow):
             if item is not None:
                 self.detections.append(item)
         if self.detect_ads_checkbox.isChecked():
-            item = NoiseScanService(self.rule_set.noise_rules).detect_line(line_number, text)
-            if item is not None:
+            items = NoiseScanService(self.rule_set.noise_rules).detect_line_all(line_number, text)
+            for item in items:
                 if (
                     self.auto_confirm_noise_checkbox.isChecked()
                     and item.confidence == NoiseConfidence.HIGH

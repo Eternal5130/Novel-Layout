@@ -20,6 +20,7 @@ from core.layout_processor import LayoutProcessor
 from core.noise_scan_service import NoiseScanService
 from core.rule_diagnostic_service import RuleDiagnosticService
 from core.rule_store import RuleStore, _rule_from_dict, _rule_to_dict
+from core.safe_regex import validate_pattern
 from core.text_normalizer import apply_replace_rules
 from core.txt_reader import TxtReader
 from models.diagnostic_item import DiagnosticItem
@@ -67,6 +68,20 @@ def validate_rule_metadata_compatibility() -> list[str]:
     compressed = apply_replace_rules("尾音~~~~~~~~，全角～～～～～", [wave_rule])
     if compressed != "尾音~~~，全角～～～":
         issues.append(f"wave compression failed: {compressed!r}")
+
+    for unsafe_pattern in (r"(a+)+$", r"(a|aa)+$", r"(?:.*a)*$"):
+        if validate_pattern(unsafe_pattern) is None:
+            issues.append(f"unsafe regex was accepted: {unsafe_pattern}")
+    if validate_pattern(r"([~～])\1{3,}") is not None:
+        issues.append("safe backreference replacement rule was rejected")
+
+    multi_rules = [
+        ScanRule(kind="keyword", pattern="广告A", action="remove_match"),
+        ScanRule(kind="keyword", pattern="广告B", action="remove_match"),
+    ]
+    multi_hits = NoiseScanService(multi_rules).detect_line_all(1, "正文广告A中间广告B结束")
+    if [item.matched_text for item in multi_hits] != ["广告A", "广告B"]:
+        issues.append(f"same-line multi-hit failed: {[item.matched_text for item in multi_hits]!r}")
     return issues
 
 

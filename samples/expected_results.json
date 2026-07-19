@@ -309,6 +309,48 @@
           ]
         }
       ]
+    },
+    "12_同行多规则命中.txt": {
+      "scan": {
+        "encoding": "UTF-8",
+        "chapters": 1,
+        "noise": 0,
+        "duplicate_warnings": 0,
+        "chapter_lines": [
+          [1, "第一章 双重清理"]
+        ]
+      },
+      "layout_checks": [
+        {
+          "name": "same-line-multiple-inline-noise",
+          "noise_rules": [
+            {
+              "kind": "keyword",
+              "pattern": "广告A",
+              "confidence": "high",
+              "action": "remove_match",
+              "description": "同行广告 A"
+            },
+            {
+              "kind": "keyword",
+              "pattern": "广告B",
+              "confidence": "high",
+              "action": "remove_match",
+              "description": "同行广告 B"
+            }
+          ],
+          "confirm_noise": true,
+          "options": {},
+          "contains": [
+            "她看见后绕过街角继续向前走。",
+            "夜色渐渐深了。"
+          ],
+          "not_contains": [
+            "广告A",
+            "广告B"
+          ]
+        }
+      ]
     }
   }
 }

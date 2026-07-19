@@ -4,6 +4,10 @@ import html
 import re
 import unicodedata
 
+from core.safe_regex import RegexSafetyError, compile_pattern
+
+CompiledReplaceRule = tuple[re.Pattern, str]
+
 _CJK_BLOCK = (
     '\u4e00-\u9fff'      # CJK Unified Ideographs
     '\u3400-\u4dbf'      # CJK Extension A
@@ -60,13 +64,33 @@ def normalize_line(
     return line
 
 
-def apply_replace_rules(line: str, rules: list) -> str:
-    """Apply enabled ReplaceRule entries in order. Each rule is a regex find+replace."""
+def compile_replace_rules(rules: list) -> list[CompiledReplaceRule]:
+    """Validate and compile enabled replacement rules once per layout run."""
+    compiled: list[CompiledReplaceRule] = []
     for rule in rules:
         if not rule.enabled:
             continue
         try:
-            line = re.sub(rule.pattern, rule.replacement, line)
+            compiled.append(
+                (compile_pattern(rule.pattern, re.IGNORECASE), rule.replacement)
+            )
+        except (RegexSafetyError, re.error):
+            pass
+    return compiled
+
+
+def apply_compiled_replace_rules(
+    line: str,
+    rules: list[CompiledReplaceRule],
+) -> str:
+    for pattern, replacement in rules:
+        try:
+            line = pattern.sub(replacement, line)
         except re.error:
             pass
     return line
+
+
+def apply_replace_rules(line: str, rules: list) -> str:
+    """Apply replacement rules to one standalone line."""
+    return apply_compiled_replace_rules(line, compile_replace_rules(rules))

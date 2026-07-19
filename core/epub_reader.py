@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import zipfile
 from pathlib import Path
+from typing import Callable
 from xml.etree import ElementTree as ET
 
 import warnings
@@ -10,6 +11,7 @@ from bs4 import BeautifulSoup, XMLParsedAsHTMLWarning
 
 warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
 
+from core.cancellation import OperationCancelled
 from models.document_state import DocumentState
 from models.review_item import DetectionItem, DetectionKind
 
@@ -17,7 +19,12 @@ from models.review_item import DetectionItem, DetectionKind
 class EpubReader:
     """Extract plain text and chapter hints from an EPUB file."""
 
-    def read(self, path: Path) -> tuple[DocumentState, list[DetectionItem]]:
+    def read(
+        self,
+        path: Path,
+        progress_cb: Callable[[int, int], None] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
+    ) -> tuple[DocumentState, list[DetectionItem]]:
         with zipfile.ZipFile(path, "r") as zf:
             namelist = zf.namelist()
             opf_path = self._find_opf(zf, namelist)
@@ -43,7 +50,10 @@ class EpubReader:
             all_lines: list[str] = []
             chapter_hints: list[DetectionItem] = []
 
-            for href in spine_hrefs:
+            total_items = len(spine_hrefs)
+            for item_index, href in enumerate(spine_hrefs, start=1):
+                if should_cancel is not None and should_cancel():
+                    raise OperationCancelled
                 title = toc_titles.get(href)
                 chapter_start_line = len(all_lines) + 1  # 1-based
 
@@ -77,6 +87,9 @@ class EpubReader:
                     )
                 else:
                     all_lines.extend(item_lines)
+
+                if progress_cb is not None:
+                    progress_cb(item_index, total_items)
 
             text = "\n".join(all_lines)
             document = DocumentState.from_text(text, source_path=path, encoding="UTF-8")

@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.ai_regex_service import GeneratedRegexRule
+from core.safe_regex import RegexSafetyError, compile_pattern, validate_pattern
 from models.document_state import DocumentState
 from models.rule_set import ReplaceRule, ScanRule
 
@@ -171,9 +172,9 @@ class AiRegexReviewDialog(QDialog):
             return _RuleEvaluation(False, True, False, safety_message, [], set())
 
         try:
-            compiled = re.compile(pattern, re.IGNORECASE)
-        except re.error as exc:
-            return _RuleEvaluation(False, True, False, f"编译失败：{exc}", [], set())
+            compiled = compile_pattern(pattern, re.IGNORECASE)
+        except RegexSafetyError as exc:
+            return _RuleEvaluation(False, True, False, str(exc), [], set())
 
         covered = {
             line_number
@@ -221,9 +222,9 @@ class AiRegexReviewDialog(QDialog):
             return _RuleEvaluation(False, True, False, safety_message, [], set())
 
         try:
-            compiled = re.compile(pattern, re.IGNORECASE)
-        except re.error as exc:
-            return _RuleEvaluation(False, True, False, f"编译失败：{exc}", [], set())
+            compiled = compile_pattern(pattern, re.IGNORECASE)
+        except RegexSafetyError as exc:
+            return _RuleEvaluation(False, True, False, str(exc), [], set())
         if compiled.search("") is not None:
             return _RuleEvaluation(False, True, False, "可匹配空文本，已拦截", [], set())
 
@@ -277,13 +278,9 @@ class AiRegexReviewDialog(QDialog):
     @staticmethod
     def _safety_block_reason(pattern: str) -> str:
         compact = pattern.strip()
-        if len(compact) > 500:
-            return "过长，已拦截"
         if compact in {".*", ".+", "^.*$", "^.+$", ".*$", "^.*", ".{0,}", "^.{0,}$"}:
             return "过宽，已拦截"
-        if re.search(r"\([^)]*[+*][^)]*\)(?:[+*]|\{\d*,?\d*\})", compact):
-            return "疑似高风险嵌套量词"
-        return ""
+        return validate_pattern(compact) or ""
 
     def _build_preview_text(self, covered_samples: set[int], union_matches: list[int]) -> str:
         lines: list[str] = []
@@ -346,8 +343,10 @@ class AiRegexReviewDialog(QDialog):
             if not pattern or self._safety_block_reason(pattern):
                 continue
             try:
-                changed = re.sub(pattern, self._replacement_text(row), changed, flags=re.IGNORECASE)
-            except re.error:
+                changed = compile_pattern(pattern, re.IGNORECASE).sub(
+                    self._replacement_text(row), changed
+                )
+            except (RegexSafetyError, re.error):
                 continue
         return changed
 
