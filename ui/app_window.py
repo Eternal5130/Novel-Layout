@@ -2439,10 +2439,13 @@ class AppWindow(QMainWindow):
             if item.kind != DetectionKind.CHAPTER:
                 continue
             sec = section_by_line.get(item.line_number)
-            if sec is not None:
-                word_count = sum(len(self.document_state.lines[ln - 1].strip()) for ln in sec.body_line_numbers if ln != sec.title_line_number)
-            else:
-                word_count = 0
+            if sec is None:
+                continue
+            word_count = sum(
+                len(self.document_state.lines[ln - 1].strip())
+                for ln in sec.body_line_numbers
+                if ln != sec.title_line_number
+            )
             label = f"第 {item.line_number} 行：{item.text}\n{word_count:,} 字"
             list_item = QListWidgetItem(label)
             list_item.setData(Qt.UserRole, item.line_number)

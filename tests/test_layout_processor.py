@@ -114,6 +114,27 @@ def test_ignored_chapter_is_processed_as_body_text() -> None:
     assert processed.lines == ["第一章标题", "正文"]
 
 
+def test_front_matter_is_not_counted_or_renumbered_as_first_chapter() -> None:
+    document = _document("序章\n开场说明\n第一章 起点\n正文\n第二章 归途")
+    detections = [
+        _chapter(1, "序章"),
+        _chapter(3, "第一章 起点"),
+        _chapter(5, "第二章 归途"),
+    ]
+
+    processed = LayoutProcessor().apply(
+        document=document,
+        detections=detections,
+        options=LayoutOptions(normalize_chapter_title=True, renumber_chapters=True),
+    )
+
+    assert [chapter.title for chapter in processed.chapters] == [
+        "第1章 起点",
+        "第2章 归途",
+    ]
+    assert processed.lines[0] == "序章"
+
+
 def test_apply_reports_progress_and_honors_cancellation() -> None:
     document = _document("\n".join(["正文"] * 1000))
     progress: list[tuple[int, int]] = []

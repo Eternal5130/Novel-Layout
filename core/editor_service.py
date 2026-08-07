@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from core.chapter_title import is_first_chapter_title
 from models.document_state import DocumentState
 from models.review_item import DetectionItem, DetectionKind, DetectionStatus
 
@@ -44,8 +45,24 @@ class EditorService:
 
         sections: list[ChapterSection] = []
 
+        # Front matter can itself match chapter rules (for example "序章" or
+        # "楔子"). The novel body starts at the first numbered chapter 1.
+        first_main_index = next(
+            (
+                index
+                for index, item in enumerate(chapter_items)
+                if is_first_chapter_title(item.text)
+            ),
+            None,
+        )
+        if first_main_index is not None:
+            chapter_items = chapter_items[first_main_index:]
+
         first_chapter_line = chapter_items[0].line_number
-        if first_chapter_line > 1:
+        has_front_matter = any(
+            line.strip() for line in document.lines[: first_chapter_line - 1]
+        )
+        if has_front_matter:
             sections.append(
                 ChapterSection(
                     title="前言",

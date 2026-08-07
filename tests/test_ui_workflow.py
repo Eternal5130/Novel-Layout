@@ -84,6 +84,43 @@ def test_main_window_open_scan_confirm_layout_and_export(
     assert "已导出整理结果" in app_window.statusBar().currentMessage()
 
 
+def test_front_matter_is_grouped_before_first_chapter(
+    qtbot,
+    monkeypatch,
+    app_window,
+    tmp_path,
+) -> None:
+    source = tmp_path / "front-matter.txt"
+    source.write_text(
+        "序章\n开场说明\n第一章 起点\n她走进街角\n第二章 归途\n她回到旧港",
+        encoding="utf-8",
+    )
+
+    _open_text_through_action(qtbot, monkeypatch, app_window, source)
+
+    assert [section.title for section in app_window.chapter_sections] == [
+        "前言",
+        "第一章 起点",
+        "第二章 归途",
+    ]
+    assert [
+        app_window.chapter_list.item(row).data(Qt.UserRole + 1)
+        for row in range(app_window.chapter_list.count())
+    ] == ["前言", "第一章 起点", "第二章 归途"]
+
+    app_window.apply_action.trigger()
+    _wait_for_idle(qtbot, app_window)
+
+    assert [chapter.title for chapter in app_window.processed_document.chapters] == [
+        "第一章 起点",
+        "第二章 归途",
+    ]
+    assert [
+        app_window.result_chapter_list.item(row).data(Qt.UserRole + 1)
+        for row in range(app_window.result_chapter_list.count())
+    ] == ["前言", "第一章 起点", "第二章 归途"]
+
+
 def test_open_failure_returns_window_to_idle(qtbot, monkeypatch, app_window, tmp_path) -> None:
     source = tmp_path / "invalid.txt"
     source.write_bytes(b"\x81\x30\x81")

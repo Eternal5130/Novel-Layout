@@ -7,6 +7,7 @@ import opencc
 
 from core.cancellation import OperationCancelled
 from core.chapter_normalizer import force_prefix_numbering, normalize_chapter
+from core.chapter_title import is_first_chapter_title
 from core.safe_regex import RegexSafetyError, compile_keyword, compile_pattern
 from core.text_normalizer import (
     apply_compiled_replace_rules,
@@ -166,11 +167,30 @@ class LayoutProcessor:
         progress_cb: Callable[[int, int], None] | None = None,
         should_cancel: Callable[[], bool] | None = None,
     ) -> ProcessedDocument:
-        chapter_line_numbers = {
-            item.line_number
-            for item in detections
-            if item.kind == DetectionKind.CHAPTER and item.status != DetectionStatus.IGNORED
-        }
+        chapter_items = sorted(
+            (
+                item
+                for item in detections
+                if item.kind == DetectionKind.CHAPTER
+                and item.status != DetectionStatus.IGNORED
+            ),
+            key=lambda item: item.line_number,
+        )
+        detected_chapter_line_numbers = {item.line_number for item in chapter_items}
+        first_main_index = next(
+            (
+                index
+                for index, item in enumerate(chapter_items)
+                if is_first_chapter_title(item.text)
+            ),
+            None,
+        )
+        main_chapter_items = (
+            chapter_items[first_main_index:]
+            if first_main_index is not None
+            else chapter_items
+        )
+        chapter_line_numbers = {item.line_number for item in main_chapter_items}
         removed_line_numbers = {
             item.line_number
             for item in detections
@@ -231,6 +251,7 @@ class LayoutProcessor:
                     for removed_text in removed_matches
                 )
 
+            is_detected_chapter_line = line_number in detected_chapter_line_numbers
             is_chapter_line = line_number in chapter_line_numbers
             if need_normalize:
                 raw_line = normalize_line(
@@ -240,24 +261,31 @@ class LayoutProcessor:
                     decode_html=options.decode_html_entities,
                     # 章节标题里的空格是结构分隔符（"第一章 章节名"），不是正文里的乱空格，
                     # 故对标题行不做汉字间空格清理；正文行仍照常清理。
-                    remove_cjk_spaces=options.remove_cjk_spaces and not is_chapter_line,
+                    remove_cjk_spaces=(
+                        options.remove_cjk_spaces and not is_detected_chapter_line
+                    ),
                 )
 
             if compiled_replace_rules:
                 raw_line = apply_compiled_replace_rules(raw_line, compiled_replace_rules)
 
             stripped = raw_line.strip()
-            if is_chapter_line and stripped:
-                chapter_seq += 1
+            if is_detected_chapter_line and stripped:
                 title = stripped
-                if options.normalize_chapter_title:
+                if is_chapter_line:
+                    chapter_seq += 1
+                if is_chapter_line and options.normalize_chapter_title:
                     if options.force_normalize:
                         title = normalize_chapter(title)
                         if options.renumber_chapters:
                             title = self._renumber_title(title, chapter_seq)
                     else:
                         title = self._normalize_chapter_title(title, chapter_seq, options.renumber_chapters)
-                if options.renumber_chapters and options.force_prefix_numbering:
+                if (
+                    is_chapter_line
+                    and options.renumber_chapters
+                    and options.force_prefix_numbering
+                ):
                     title = force_prefix_numbering(title, chapter_seq)
                 if formatted_lines and formatted_lines[-1] != "":
                     formatted_lines.append("")
