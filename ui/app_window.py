@@ -178,6 +178,7 @@ def _build_result_html_css(scale: float = 1.0) -> str:
     }}
     .line {{
         margin: 0 0 6px 0;
+        white-space: pre-wrap;
     }}
     .line-link {{
         display: block;
@@ -548,6 +549,7 @@ class AppWindow(QMainWindow):
         toolbar.addAction(self.scan_action)
 
         self.apply_action = QAction("执行整理", self)
+        self.apply_action.setToolTip("按固定小说规则执行整理；清洗、替换和内容转换按各自设置执行")
         self.apply_action.triggered.connect(self.apply_layout)
         toolbar.addAction(self.apply_action)
 
@@ -860,7 +862,7 @@ class AppWindow(QMainWindow):
         layout.setSpacing(12)
 
         # --- 文本清洗 ---
-        # All five basic cleanups default on and are rarely toggled individually,
+        # Character cleanups default on and are rarely toggled individually,
         # so they live behind a single "标准清洗" master toggle (a tristate
         # select-all) with the per-item switches collapsed under "高级".
         clean_group = QGroupBox("文本清洗", self)
@@ -873,8 +875,8 @@ class AppWindow(QMainWindow):
         self.clean_master_checkbox = QCheckBox("标准清洗（推荐）")
         self.clean_master_checkbox.setTristate(True)
         self.clean_master_checkbox.setToolTip(
-            "一键开关全部基础清洗：不可见字符 / 全角转半角、HTML 实体解码、汉字间空格、"
-            "合并连续空行、段首缩进。展开“高级”可单独控制每一项。"
+            "一键开关字符清洗：不可见字符 / 全角字母数字转半角、HTML 实体解码、"
+            "汉字间空格。展开“高级”可单独控制；不影响固定排版规则。"
         )
         self.clean_master_checkbox.clicked.connect(self._on_clean_master_clicked)
         clean_header.addWidget(self.clean_master_checkbox)
@@ -912,16 +914,6 @@ class AppWindow(QMainWindow):
         self.remove_cjk_spaces_checkbox.setToolTip("删除相邻汉字之间多余的空格")
         clean_layout.addWidget(self.remove_cjk_spaces_checkbox, 1, 0)
 
-        self.cleanup_blank_lines_checkbox = QCheckBox("合并连续空行")
-        self.cleanup_blank_lines_checkbox.setChecked(True)
-        self.cleanup_blank_lines_checkbox.setToolTip("将多个连续空行压缩为单个空行")
-        clean_layout.addWidget(self.cleanup_blank_lines_checkbox, 1, 1)
-
-        self.normalize_indent_checkbox = QCheckBox("段首缩进")
-        self.normalize_indent_checkbox.setChecked(True)
-        self.normalize_indent_checkbox.setToolTip("统一段首缩进为四个空格")
-        clean_layout.addWidget(self.normalize_indent_checkbox, 2, 0)
-
         for cb in self._clean_detail_checkboxes():
             cb.toggled.connect(self._sync_clean_master_state)
         self.clean_advanced_container.setVisible(False)
@@ -930,8 +922,8 @@ class AppWindow(QMainWindow):
 
         layout.addWidget(clean_group)
 
-        # --- 章节与排版 ---
-        options_group = QGroupBox("章节与排版", self)
+        # --- 识别与转换 ---
+        options_group = QGroupBox("识别与转换", self)
         options_layout = QGridLayout(options_group)
         options_layout.setContentsMargins(12, 10, 12, 8)
         options_layout.setSpacing(4)
@@ -951,6 +943,8 @@ class AppWindow(QMainWindow):
         chapter_format_label = QLabel("章节标题：")
         options_layout.addWidget(chapter_format_label, 1, 0)
         self.chapter_format_combo = QComboBox()
+        chapter_format_label.setBuddy(self.chapter_format_combo)
+        self.chapter_format_combo.setAccessibleName("章节标题处理")
         self.chapter_format_combo.setToolTip("选择章节标题的统一方式（悬停每一项查看说明）")
         for label, tip, flags in _CHAPTER_FORMAT_PRESETS:
             self.chapter_format_combo.addItem(label, flags)
@@ -959,19 +953,16 @@ class AppWindow(QMainWindow):
             )
         options_layout.addWidget(self.chapter_format_combo, 1, 1)
 
-        self.split_long_lines_checkbox = QCheckBox("拆分长段落")
-        self.split_long_lines_checkbox.setChecked(False)
-        self.split_long_lines_checkbox.setToolTip("将超长段落按标点拆分")
-        options_layout.addWidget(self.split_long_lines_checkbox, 2, 0)
-
         self.auto_confirm_noise_checkbox = QCheckBox("自动确认高可信冗余")
         self.auto_confirm_noise_checkbox.setChecked(False)
         self.auto_confirm_noise_checkbox.setToolTip("扫描后仅将高可信度冗余标记为已确认")
-        options_layout.addWidget(self.auto_confirm_noise_checkbox, 2, 1)
+        options_layout.addWidget(self.auto_confirm_noise_checkbox, 2, 0, 1, 2)
 
         convert_label = QLabel("简繁转换：")
         options_layout.addWidget(convert_label, 3, 0)
         self.convert_chinese_combo = QComboBox()
+        convert_label.setBuddy(self.convert_chinese_combo)
+        self.convert_chinese_combo.setAccessibleName("简繁转换")
         self.convert_chinese_combo.setToolTip("整理时对全文做简繁转换（基于 OpenCC）")
         self.convert_chinese_combo.addItem("不转换", "")
         self.convert_chinese_combo.addItem("简体 → 繁体", "s2t")
@@ -1166,11 +1157,8 @@ class AppWindow(QMainWindow):
             "strip_invisible": self.strip_invisible_checkbox,
             "decode_html": self.decode_html_checkbox,
             "remove_cjk_spaces": self.remove_cjk_spaces_checkbox,
-            "cleanup_blank_lines": self.cleanup_blank_lines_checkbox,
-            "normalize_indent": self.normalize_indent_checkbox,
             "detect_chapter": self.detect_chapter_checkbox,
             "detect_ads": self.detect_ads_checkbox,
-            "split_long_lines": self.split_long_lines_checkbox,
             "auto_confirm_noise": self.auto_confirm_noise_checkbox,
         }
 
@@ -1224,6 +1212,8 @@ class AppWindow(QMainWindow):
     def _apply_options(self, options: dict) -> None:
         if not options:
             return
+        # Obsolete layout presets, spacing, punctuation and split flags are
+        # intentionally ignored. Only independent processing choices survive.
         cbmap = self._option_checkbox_map()
         for key, checkbox in cbmap.items():
             if key in options:
@@ -1247,8 +1237,6 @@ class AppWindow(QMainWindow):
             self.strip_invisible_checkbox,
             self.decode_html_checkbox,
             self.remove_cjk_spaces_checkbox,
-            self.cleanup_blank_lines_checkbox,
-            self.normalize_indent_checkbox,
         )
 
     def _on_clean_advanced_toggled(self, checked: bool) -> None:
@@ -1338,9 +1326,6 @@ class AppWindow(QMainWindow):
 
         normalize_title, force_normalize, renumber, force_prefix = self._chapter_format_flags()
         options = LayoutOptions(
-            collapse_blank_lines=self.cleanup_blank_lines_checkbox.isChecked(),
-            normalize_indent=self.normalize_indent_checkbox.isChecked(),
-            split_long_lines=self.split_long_lines_checkbox.isChecked(),
             normalize_chapter_title=normalize_title,
             force_normalize=force_normalize,
             renumber_chapters=renumber,
@@ -1622,11 +1607,8 @@ class AppWindow(QMainWindow):
             self.strip_invisible_checkbox,
             self.decode_html_checkbox,
             self.remove_cjk_spaces_checkbox,
-            self.cleanup_blank_lines_checkbox,
-            self.normalize_indent_checkbox,
             self.detect_chapter_checkbox,
             self.detect_ads_checkbox,
-            self.split_long_lines_checkbox,
             self.auto_confirm_noise_checkbox,
         ):
             cb.setEnabled(idle)

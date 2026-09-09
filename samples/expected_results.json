@@ -7,14 +7,38 @@
         "noise": 0,
         "duplicate_warnings": 0,
         "chapter_lines": [
-          [1, "序章"],
-          [4, "第一章 深渊"],
-          [7, "第12章 归来"],
-          [10, "12. 觉醒"],
-          [13, "3：雨夜"],
-          [16, "Chapter 4 Reunion"],
-          [19, "Part 2 Turning Point"],
-          [22, "番外 风雪夜归人"]
+          [
+            1,
+            "序章"
+          ],
+          [
+            4,
+            "第一章 深渊"
+          ],
+          [
+            7,
+            "第12章 归来"
+          ],
+          [
+            10,
+            "12. 觉醒"
+          ],
+          [
+            13,
+            "3：雨夜"
+          ],
+          [
+            16,
+            "Chapter 4 Reunion"
+          ],
+          [
+            19,
+            "Part 2 Turning Point"
+          ],
+          [
+            22,
+            "番外 风雪夜归人"
+          ]
         ]
       }
     },
@@ -25,7 +49,10 @@
         "noise": 0,
         "duplicate_warnings": 0,
         "chapter_lines": [
-          [7, "前言"]
+          [
+            7,
+            "前言"
+          ]
         ]
       }
     },
@@ -36,11 +63,26 @@
         "noise": 0,
         "duplicate_warnings": 5,
         "chapter_lines": [
-          [1, "第一章 雨夜"],
-          [4, "第1章 雨夜"],
-          [7, "第一章：雨夜"],
-          [10, "第二章 火种"],
-          [13, "第二章 火种"]
+          [
+            1,
+            "第一章 雨夜"
+          ],
+          [
+            4,
+            "第1章 雨夜"
+          ],
+          [
+            7,
+            "第一章：雨夜"
+          ],
+          [
+            10,
+            "第二章 火种"
+          ],
+          [
+            13,
+            "第二章 火种"
+          ]
         ]
       },
       "diagnostics": {
@@ -57,13 +99,28 @@
         "noise": 3,
         "duplicate_warnings": 0,
         "chapter_lines": [
-          [1, "第一章 起点"],
-          [8, "第二章 重逢"]
+          [
+            1,
+            "第一章 起点"
+          ],
+          [
+            8,
+            "第二章 重逢"
+          ]
         ],
         "noise_lines": [
-          [3, "更多章节请访问 https://example-pirate.site/read/12345"],
-          [5, "本书由 www.fake-mirror.net 整理发布，请勿用于商业用途。"],
-          [10, "全文阅读尽在 www.fake-mirror.net"]
+          [
+            3,
+            "更多章节请访问 https://example-pirate.site/read/12345"
+          ],
+          [
+            5,
+            "本书由 www.fake-mirror.net 整理发布，请勿用于商业用途。"
+          ],
+          [
+            10,
+            "全文阅读尽在 www.fake-mirror.net"
+          ]
         ]
       },
       "layout_checks": [
@@ -90,8 +147,14 @@
         "noise": 0,
         "duplicate_warnings": 0,
         "chapter_lines": [
-          [1, "第一章 晨雾"],
-          [4, "第二章 归途"]
+          [
+            1,
+            "第一章 晨雾"
+          ],
+          [
+            4,
+            "第二章 归途"
+          ]
         ]
       },
       "diagnostics": {
@@ -175,7 +238,7 @@
         }
       ]
     },
-    "08_长段切分_章节标准化.txt": {
+    "08_长段保留_章节标准化.txt": {
       "scan": {
         "encoding": "UTF-8",
         "chapters": 3,
@@ -184,10 +247,8 @@
       },
       "layout_checks": [
         {
-          "name": "split-normalize-renumber",
+          "name": "preserve-long-paragraphs-with-normalize-renumber",
           "options": {
-            "split_long_lines": true,
-            "split_threshold": 45,
             "normalize_chapter_title": true,
             "force_normalize": true,
             "renumber_chapters": true
@@ -200,14 +261,39 @@
           "contains": [
             "第2章 旧港",
             "第3章 回声",
-            "欸?我?怎么会是我?",
-            "她往后退了半步,可那枚戒指还是在众人注视下落进了她的掌心。"
+            "欸？我？怎么会是我？",
+            "她往后退了半步，可那枚戒指还是在众人注视下落进了她的掌心。"
           ],
           "not_contains": [
             "12. 旧港",
             "第5章 回声"
           ],
-          "line_count_min": 12
+          "lines": [
+            "第1章 起风了",
+            "",
+            "　　“你听见了吗？”她压低声音问。“我听见了。”他盯着门外的黑暗，“像是有人在走廊尽头敲墙。”可下一秒，所有声音都消失了，只有钟摆还在一下、一下地响着。",
+            "",
+            "第2章 旧港",
+            "",
+            "　　他本来以为只是去旧港取回一封信，没想到在仓库尽头看见了十年前失踪的人，那人抬起头来，像是早就知道他会来。",
+            "",
+            "第3章 回声",
+            "",
+            "　　“欸？我？怎么会是我？”她往后退了半步，可那枚戒指还是在众人注视下落进了她的掌心。她抬头看见高窗外的雨线，忽然意识到今晚没有任何人能离开这里。"
+          ],
+          "source_line_numbers": [
+            1,
+            null,
+            2,
+            3,
+            4,
+            null,
+            5,
+            6,
+            7,
+            null,
+            8
+          ]
         }
       ]
     },
@@ -230,13 +316,13 @@
             "convert_chinese": "s2t"
           },
           "contains": [
-            "簡體:風從廢墟盡頭吹來,鐘聲落在長街上。",
-            "混合:後來他說,這不是夢,只是你還沒醒。"
+            "簡體：風從廢墟盡頭吹來，鐘聲落在長街上。",
+            "混合：後來他說，這不是夢，只是你還沒醒。"
           ],
           "not_contains": [
-            "简体:风从废墟尽头吹来",
+            "简体：风从废墟尽头吹来",
             "钟声落在长街上",
-            "后来他说,这不是梦",
+            "后来他说，这不是梦",
             "只是你还没醒"
           ]
         },
@@ -246,13 +332,13 @@
             "convert_chinese": "t2s"
           },
           "contains": [
-            "简体:风从废墟尽头吹来,钟声落在长街上。",
-            "混合:后来他说,这不是梦,只是你还没醒。"
+            "简体：风从废墟尽头吹来，钟声落在长街上。",
+            "混合：后来他说，这不是梦，只是你还没醒。"
           ],
           "not_contains": [
-            "繁體:風從廢墟盡頭吹來",
+            "繁體：風從廢墟盡頭吹來",
             "鐘聲落在長街上",
-            "後來他說,這不是夢",
+            "後來他說，這不是夢",
             "只是你還沒醒"
           ]
         }
@@ -273,10 +359,22 @@
         "noise": 0,
         "duplicate_warnings": 0,
         "chapter_lines": [
-          [1, "第一章 起点"],
-          [7, "第二章 回声"],
-          [12, "第三章 雨夜"],
-          [17, "第四章 归途"]
+          [
+            1,
+            "第一章 起点"
+          ],
+          [
+            7,
+            "第二章 回声"
+          ],
+          [
+            12,
+            "第三章 雨夜"
+          ],
+          [
+            17,
+            "第四章 归途"
+          ]
         ]
       },
       "diagnostics": {
@@ -317,7 +415,10 @@
         "noise": 0,
         "duplicate_warnings": 0,
         "chapter_lines": [
-          [1, "第一章 双重清理"]
+          [
+            1,
+            "第一章 双重清理"
+          ]
         ]
       },
       "layout_checks": [
@@ -348,6 +449,152 @@
           "not_contains": [
             "广告A",
             "广告B"
+          ]
+        }
+      ]
+    },
+    "13_小说排版_段落映射.txt": {
+      "scan": {
+        "encoding": "UTF-8",
+        "chapters": 3,
+        "noise": 0,
+        "duplicate_warnings": 0,
+        "chapter_lines": [
+          [
+            1,
+            "序章"
+          ],
+          [
+            4,
+            "第一章 起点"
+          ],
+          [
+            11,
+            "第二章 归途"
+          ]
+        ]
+      },
+      "layout_checks": [
+        {
+          "name": "fixed-novel-layout",
+          "options": {},
+          "chapter_titles": [
+            "第一章 起点",
+            "第二章 归途"
+          ],
+          "lines": [
+            "序章",
+            "",
+            "　　这是一段说明。",
+            "",
+            "第一章 起点",
+            "",
+            "　　他说, \"你好!\"",
+            "　　另一个段落没有句末标点",
+            "　　下一行仍然独立。",
+            "",
+            "第二章 归途",
+            "",
+            "　　金额1,000，圆周率3.14。"
+          ],
+          "source_line_numbers": [
+            1,
+            null,
+            2,
+            3,
+            4,
+            null,
+            5,
+            8,
+            9,
+            10,
+            11,
+            null,
+            12
+          ]
+        },
+        {
+          "name": "fixed-layout-with-explicit-title-renumbering",
+          "options": {
+            "normalize_chapter_title": true,
+            "renumber_chapters": true
+          },
+          "chapter_titles": [
+            "第1章 起点",
+            "第2章 归途"
+          ],
+          "lines": [
+            "序章",
+            "",
+            "　　这是一段说明。",
+            "",
+            "第1章 起点",
+            "",
+            "　　他说, \"你好!\"",
+            "　　另一个段落没有句末标点",
+            "　　下一行仍然独立。",
+            "",
+            "第2章 归途",
+            "",
+            "　　金额1,000，圆周率3.14。"
+          ],
+          "source_line_numbers": [
+            1,
+            null,
+            2,
+            3,
+            4,
+            null,
+            5,
+            8,
+            9,
+            10,
+            11,
+            null,
+            12
+          ]
+        },
+        {
+          "name": "fixed-layout-with-cleaning-disabled",
+          "options": {
+            "strip_invisible_chars": false,
+            "decode_html_entities": false,
+            "nfkc_normalize": false,
+            "remove_cjk_spaces": false
+          },
+          "chapter_titles": [
+            "第一章 起点",
+            "第二章 归途"
+          ],
+          "lines": [
+            "序章",
+            "",
+            "　　这是一段说明。",
+            "",
+            "第一章 起点",
+            "",
+            "　　他说, \"你好!\"",
+            "　　另一个段落没有句末标点",
+            "　　下一行仍然独立。",
+            "",
+            "第二章 归途",
+            "",
+            "　　金额1,000，圆周率3.14。"
+          ],
+          "source_line_numbers": [
+            1,
+            null,
+            2,
+            3,
+            4,
+            null,
+            5,
+            8,
+            9,
+            10,
+            11,
+            null,
+            12
           ]
         }
       ]

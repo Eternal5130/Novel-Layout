@@ -26,9 +26,44 @@ def _strip_invisible(line: str) -> str:
     return line
 
 
+# Split around full-width ASCII punctuation before normalizing the other spans.
+# No private-use placeholders: real PUA characters and arbitrarily long input
+# must survive, and combining sequences within each span must still compose.
+_FULLWIDTH_PUNCT_RE = re.compile(r"([！-／：-＠［-｀｛-～])")
+
+
+# Treat neighbouring half-/full-width punctuation as one run. Looking at one
+# character at a time corrupts 中文！！！ or ＊＊＊ by narrowing only the middle.
+_PUNCTUATION_RUN_RE = re.compile(r"[!-/:-@\[-`{-~！-／：-＠［-｀｛-～]+")
+
+
+def _is_halfwidth_word_char(ch: str) -> bool:
+    return ch.isascii() and ch.isalnum()
+
+
 def _nfkc_normalize(line: str) -> str:
-    """NFKC: full-width letters/digits → half-width, variant chars, etc."""
-    return unicodedata.normalize('NFKC', line)
+    """Normalize letters/digits while preserving Chinese punctuation runs.
+
+    A punctuation run is narrowed only between ASCII letters/digits, allowing
+    full-width URLs to be cleaned without corrupting dialogue or scene dividers.
+    Normalizing entire non-punctuation spans also preserves NFKC composition.
+    """
+    spans = _FULLWIDTH_PUNCT_RE.split(line)
+    normalized = ''.join(
+        span if index % 2 else unicodedata.normalize('NFKC', span)
+        for index, span in enumerate(spans)
+    )
+    if len(spans) == 1:
+        return normalized
+
+    def normalize_ascii_run(match: re.Match) -> str:
+        previous = normalized[match.start() - 1] if match.start() else ''
+        following = normalized[match.end()] if match.end() < len(normalized) else ''
+        if _is_halfwidth_word_char(previous) and _is_halfwidth_word_char(following):
+            return unicodedata.normalize('NFKC', match.group())
+        return match.group()
+
+    return _PUNCTUATION_RUN_RE.sub(normalize_ascii_run, normalized)
 
 
 def _decode_html_entities(line: str) -> str:

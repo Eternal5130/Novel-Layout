@@ -274,6 +274,13 @@ def run_layout_check(
         replace_rules=replace_rules,
     )
 
+    # Layout regressions need exact whitespace and provenance, not just snippets.
+    for key, actual in (("lines", processed.lines), ("source_line_numbers", processed.source_line_numbers)):
+        if key in check and check[key] != actual:
+            issues.append(f"[{check['name']}] {key} expected {check[key]!r} but got {actual!r}")
+    if len(processed.lines) != len(processed.source_line_numbers):
+        issues.append(f"[{check['name']}] output lines and source mappings have different lengths")
+
     for snippet in check.get("contains", []):
         if snippet not in processed.text:
             issues.append(f"[{check['name']}] missing text: {snippet}")

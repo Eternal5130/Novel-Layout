@@ -67,13 +67,13 @@ def test_layout_task_emits_processed_document(qtbot) -> None:
     task = LayoutTask(
         document=_document("正文"),
         detections=[],
-        options=LayoutOptions(normalize_indent=False),
+        options=LayoutOptions(),
     )
 
     with qtbot.waitSignal(task.signals.finished, timeout=1000) as blocker:
         task.run()
 
-    assert blocker.args[0].text == "正文"
+    assert blocker.args[0].text == "　　正文"
 
 
 def test_ai_task_uses_service_and_emits_rules(qtbot, monkeypatch) -> None:

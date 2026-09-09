@@ -1,25 +1,23 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 
+from models.format_options import FormatOptions
+from models.paragraph import Paragraph
 from models.rule_set import NoiseConfidence
 
 
 @dataclass(slots=True)
-class LayoutOptions:
-    collapse_blank_lines: bool = True
-    normalize_indent: bool = True
-    split_long_lines: bool = False
-    split_threshold: int = 500
-    normalize_chapter_title: bool = False
-    force_normalize: bool = False
-    renumber_chapters: bool = False
-    force_prefix_numbering: bool = False
-    convert_chinese: str = ""  # "s2t" = 简→繁, "t2s" = 繁→简, "" = 不转换
+class LayoutOptions(FormatOptions):
+    """Character cleanup and optional content transformations for novel layout."""
+
     decode_html_entities: bool = True
     strip_invisible_chars: bool = True
     nfkc_normalize: bool = True
     remove_cjk_spaces: bool = True
+
+    def to_format_options(self) -> FormatOptions:
+        return FormatOptions(**{item.name: getattr(self, item.name) for item in fields(FormatOptions)})
 
 
 @dataclass(slots=True)
@@ -48,3 +46,5 @@ class ProcessedDocument:
     inline_removals: list[InlineRemoval] = field(default_factory=list)
     chapter_line_numbers: set[int] = field(default_factory=set)
     chapters: list[ProcessedChapter] = field(default_factory=list)
+    # Cleaned/classified paragraphs before formatting, with complete source provenance.
+    paragraphs: list[Paragraph] = field(default_factory=list)
