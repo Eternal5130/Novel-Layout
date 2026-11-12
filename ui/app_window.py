@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import difflib
+import json
 import threading
 from collections import defaultdict, deque
 from dataclasses import replace
@@ -19,6 +20,7 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import QAction, QFont, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -28,6 +30,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -66,7 +69,7 @@ from models.document_state import DocumentState
 from models.edit_operation import EditOperation
 from models.processed_document import LayoutOptions, ProcessedDocument
 from models.review_item import DetectionItem, DetectionKind, DetectionStatus
-from models.rule_set import NoiseAction, NoiseConfidence, ScanRule
+from models.rule_set import NoiseAction, NoiseConfidence, ReplaceRule, RuleSet, ScanRule
 from ui import tokens
 from ui.detection_table_model import DetectionFilterProxyModel, DetectionTableModel, DetectionTableDelegate
 from ui.error_dialog import show_scrollable_error
@@ -611,6 +614,17 @@ class AppWindow(QMainWindow):
             "QToolButton::menu-indicator { image: none; width: 0; }"
         )
         settings_menu = QMenu(self.settings_button)
+        self.import_rules_action = QAction("导入规则...", self)
+        self.import_rules_action.setToolTip("从 JSON 文件导入规则")
+        self.import_rules_action.triggered.connect(self.import_rules)
+        settings_menu.addAction(self.import_rules_action)
+
+        self.export_rules_action = QAction("导出规则...", self)
+        self.export_rules_action.setToolTip("将当前所有规则导出为 JSON 文件备份")
+        self.export_rules_action.triggered.connect(self.export_rules)
+        settings_menu.addAction(self.export_rules_action)
+
+        settings_menu.addSeparator()
         settings_menu.addAction(self.ai_settings_action)
         settings_menu.addAction(self.shortcut_settings_action)
         self.settings_button.setMenu(settings_menu)
@@ -648,7 +662,10 @@ class AppWindow(QMainWindow):
         layout.addWidget(self.chapter_search_input)
 
         self.chapter_list = QListWidget(self)
+        self.chapter_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.chapter_list.currentRowChanged.connect(self._handle_selected_chapter)
+        self.chapter_list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.chapter_list.customContextMenuRequested.connect(self._show_chapter_list_context_menu)
         layout.addWidget(self.chapter_list, 1)
 
         return group
@@ -1839,9 +1856,29 @@ class AppWindow(QMainWindow):
         index = self.detection_table.indexAt(pos)
         selection_model = self.detection_table.selectionModel()
         if index.isValid() and selection_model is not None and not selection_model.isSelected(index):
-            selection_model.setCurrentIndex(index, QItemSelectionModel.ClearAndSelect)
+            selection_model.select(index, QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Rows)
+            selection_model.setCurrentIndex(index, QItemSelectionModel.NoUpdate)
 
         has_selection = len(self.detection_table.selectionModel().selectedRows()) > 0
+        selected_rows = self.detection_table.selectionModel().selectedRows()
+        selected_items: list[DetectionItem] = []
+        for proxy_index in selected_rows:
+            source_row = self.detection_filter_proxy_model.mapToSource(proxy_index).row()
+            det = self.detection_table_model.detection_at(source_row)
+            if det is not None:
+                selected_items.append(det)
+
+        chapter_items = [d for d in selected_items if d.kind == DetectionKind.CHAPTER]
+
+        # Resolve unique chapter sections for selected chapter items
+        target_for_sections = chapter_items
+        chapter_sections: list[ChapterSection] = []
+        seen_starts = set()
+        for det in target_for_sections:
+            sec = self.editor_service.section_for_line(self.chapter_sections, det.line_number)
+            if sec is not None and sec.start_line not in seen_starts:
+                seen_starts.add(sec.start_line)
+                chapter_sections.append(sec)
 
         menu = QMenu(self)
         confirm_action = menu.addAction("确认")
@@ -1852,6 +1889,21 @@ class AppWindow(QMainWindow):
         batch_confirm_noise_action = batch_menu.addAction("全确认冗余")
         batch_ignore_chapter_action = batch_menu.addAction("全忽略章节")
         batch_reset_all_action = batch_menu.addAction("重置全部")
+
+        delete_title_action = None
+        delete_chapter_action = None
+        if chapter_items:
+            menu.addSeparator()
+            if len(chapter_items) == 1:
+                delete_title_action = menu.addAction("删除标题行")
+            else:
+                delete_title_action = menu.addAction("批量删除标题行")
+
+        if chapter_sections:
+            if len(chapter_sections) == 1:
+                delete_chapter_action = menu.addAction("删除章节")
+            else:
+                delete_chapter_action = menu.addAction("批量删除章节")
 
         confirm_action.setEnabled(has_selection)
         ignore_action.setEnabled(has_selection)
@@ -1870,6 +1922,10 @@ class AppWindow(QMainWindow):
             self._batch_change_status(DetectionKind.CHAPTER, DetectionStatus.IGNORED)
         elif chosen == batch_reset_all_action:
             self._batch_reset_all()
+        elif chosen == delete_title_action and chapter_items:
+            self._delete_chapter_title_lines(chapter_items)
+        elif chosen == delete_chapter_action and chapter_sections:
+            self._delete_chapter_sections(chapter_sections)
 
     def _show_source_preview_context_menu(self, pos) -> None:
         if not self.document_state.lines:
@@ -1884,9 +1940,16 @@ class AppWindow(QMainWindow):
         clicked_line = clicked_row.line_number if clicked_row is not None else None
         selected_lines = self._selected_source_line_numbers()
         has_samples = bool(self.ai_regex_samples)
+        target_line = clicked_line if clicked_line is not None else self.source_focus_line
+        current_section = (
+            self.editor_service.section_for_line(self.chapter_sections, target_line)
+            if self.chapter_sections and target_line
+            else None
+        )
 
         menu = QMenu(self)
         edit_section_action = menu.addAction("整段编辑")
+        delete_chapter_action = menu.addAction("删除当前章节")
         menu.addSeparator()
         add_sample_action = menu.addAction("加入样例")
         generate_action = menu.addAction("AI生成规则")
@@ -1895,6 +1958,7 @@ class AppWindow(QMainWindow):
         clear_samples_action = menu.addAction("清空样例")
 
         edit_section_action.setEnabled((not self._busy) and clicked_line is not None)
+        delete_chapter_action.setEnabled((not self._busy) and current_section is not None)
         add_sample_action.setEnabled((not self._busy) and bool(selected_lines))
         generate_action.setEnabled((not self._busy) and (bool(selected_lines) or has_samples))
         delete_action.setEnabled((not self._busy) and bool(selected_lines))
@@ -1905,6 +1969,9 @@ class AppWindow(QMainWindow):
             if clicked_line is not None:
                 self._focus_line_for_edit(clicked_line, switch_to_source_preview=False)
             self.edit_current_section()
+        elif chosen == delete_chapter_action:
+            if current_section is not None:
+                self._delete_chapter_section(current_section)
         elif chosen == add_sample_action:
             self.add_ai_regex_samples()
         elif chosen == generate_action:
@@ -2215,6 +2282,7 @@ class AppWindow(QMainWindow):
         self.result_focus_source_line = detection.line_number
         self.current_paragraph_line = detection.line_number
         self._render_source_preview(preserve_view=True)
+        self._select_chapter_row_for_line(detection.line_number)
         self._refresh_editor_panel()
         self.preview_tabs.setCurrentWidget(self.source_preview_tab)
 
@@ -2459,6 +2527,10 @@ class AppWindow(QMainWindow):
                 target_row = row
         was_blocked = self.chapter_list.blockSignals(True)
         self.chapter_list.setCurrentRow(target_row)
+        if target_row >= 0:
+            target_item = self.chapter_list.item(target_row)
+            if target_item is not None:
+                self.chapter_list.scrollToItem(target_item)
         self.chapter_list.blockSignals(was_blocked)
 
     def _populate_result_outline(self) -> None:
@@ -2589,7 +2661,8 @@ class AppWindow(QMainWindow):
             self.diagnostics_table.setRowCount(0)
             self.diagnostics_summary_label.setText(message)
             self._set_diag_html(f"<div class='meta'>{escape(message)}</div>")
-            self.diagnostic_suggest_button.setVisible(False)
+            if hasattr(self, "diagnostic_suggest_button"):
+                self.diagnostic_suggest_button.setVisible(False)
 
     def _populate_diagnostics(self) -> None:
         self.diagnostics_table.blockSignals(True)
@@ -2660,7 +2733,8 @@ class AppWindow(QMainWindow):
         if detail:
             body += f"<div class='line'><strong>详情：</strong><br/>{detail}</div>"
         self._set_diag_html(body)
-        self.diagnostic_suggest_button.setVisible(bool(item.suggested_rule_pattern))
+        if hasattr(self, "diagnostic_suggest_button"):
+            self.diagnostic_suggest_button.setVisible(bool(item.suggested_rule_pattern))
 
     def _suggest_noise_rule_from_diagnostic(self) -> None:
         rows = self.diagnostics_table.selectionModel().selectedRows() if self.diagnostics_table.selectionModel() else []
@@ -3081,6 +3155,213 @@ class AppWindow(QMainWindow):
             new_document=new_document,
             focus_line=focus_line,
         )
+
+    def _delete_chapter_title_lines(self, items: list[DetectionItem]) -> None:
+        if self._busy or not self.document_state.lines:
+            return
+        valid_items = [it for it in items if 1 <= it.line_number <= len(self.document_state.lines)]
+        if not valid_items:
+            return
+        line_numbers = {it.line_number for it in valid_items}
+        count = len(line_numbers)
+
+        new_doc, focus_line = self.editor_service.delete_lines(self.document_state, line_numbers)
+        self._commit_bulk_edit(
+            description=f"删除标题行（{count} 行）",
+            new_document=new_doc,
+            focus_line=focus_line,
+        )
+
+    def _show_chapter_list_context_menu(self, pos) -> None:
+        if self._busy or not self.document_state.lines:
+            return
+        clicked_item = self.chapter_list.itemAt(pos)
+        if clicked_item is None:
+            return
+
+        selected_items = self.chapter_list.selectedItems()
+        if clicked_item not in selected_items:
+            self.chapter_list.clearSelection()
+            clicked_item.setSelected(True)
+            self.chapter_list.setCurrentItem(clicked_item)
+            selected_items = [clicked_item]
+
+        selected_sections: list[ChapterSection] = []
+        seen_starts = set()
+        for it in selected_items:
+            line_number = it.data(Qt.UserRole)
+            if isinstance(line_number, int):
+                sec = self.editor_service.section_for_line(self.chapter_sections, line_number)
+                if sec is not None and sec.start_line not in seen_starts:
+                    seen_starts.add(sec.start_line)
+                    selected_sections.append(sec)
+
+        if not selected_sections:
+            return
+
+        menu = QMenu(self)
+        if len(selected_sections) == 1:
+            section = selected_sections[0]
+            title_snippet = section.title if len(section.title) <= 15 else section.title[:15] + "…"
+            delete_chapter_action = menu.addAction(f"删除章节《{title_snippet}》")
+            menu.addSeparator()
+            merge_prev_action = menu.addAction("合并到上一章")
+            rename_action = menu.addAction("重命名章节标题")
+            menu.addSeparator()
+            edit_action = menu.addAction("整段编辑此章")
+
+            current_idx = next(
+                (i for i, s in enumerate(self.chapter_sections) if s.start_line == section.start_line),
+                None,
+            )
+            merge_prev_action.setEnabled(
+                (not self._busy)
+                and current_idx is not None
+                and current_idx > 0
+                and section.title_line_number is not None
+            )
+            rename_action.setEnabled((not self._busy) and section.title_line_number is not None)
+            edit_action.setEnabled(not self._busy)
+
+            chosen = menu.exec(self.chapter_list.viewport().mapToGlobal(pos))
+            if chosen == delete_chapter_action:
+                self._delete_chapter_sections(selected_sections)
+            elif chosen == merge_prev_action:
+                self._merge_chapter_into_previous(section)
+            elif chosen == rename_action:
+                self._rename_chapter(section)
+            elif chosen == edit_action:
+                self._focus_line_for_edit(section.start_line, switch_to_source_preview=False)
+                self.edit_current_section()
+        else:
+            delete_chapters_action = menu.addAction("批量删除章节")
+            chosen = menu.exec(self.chapter_list.viewport().mapToGlobal(pos))
+            if chosen == delete_chapters_action:
+                self._delete_chapter_sections(selected_sections)
+
+    def _delete_chapter_section(self, section: ChapterSection) -> None:
+        self._delete_chapter_sections([section])
+
+    def _delete_chapter_sections(self, sections: list[ChapterSection]) -> None:
+        if self._busy or not self.document_state.lines or not sections:
+            return
+        lines_to_delete: set[int] = set()
+        for sec in sections:
+            lines_to_delete.update(range(sec.start_line, sec.end_line + 1))
+        new_doc, focus_line = self.editor_service.delete_lines(self.document_state, lines_to_delete)
+        if len(sections) == 1:
+            desc = f"删除章节：{sections[0].title}"
+        else:
+            desc = f"批量删除 {len(sections)} 个章节"
+        self._commit_bulk_edit(
+            description=desc,
+            new_document=new_doc,
+            focus_line=focus_line,
+        )
+
+    def _merge_chapter_into_previous(self, section: ChapterSection) -> None:
+        if self._busy or not self.document_state.lines or section.title_line_number is None:
+            return
+        new_doc, focus_line = self.editor_service.delete_line(
+            self.document_state,
+            section.title_line_number,
+        )
+        self._commit_bulk_edit(
+            description=f"合并章节：{section.title} 到上一章",
+            new_document=new_doc,
+            focus_line=focus_line,
+        )
+
+    def _rename_chapter(self, section: ChapterSection) -> None:
+        if self._busy or not self.document_state.lines or section.title_line_number is None:
+            return
+        new_title, ok = QInputDialog.getText(
+            self,
+            "重命名章节",
+            "请输入新的章节标题：",
+            QLineEdit.Normal,
+            section.title,
+        )
+        clean_title = new_title.replace("\r", "").replace("\n", "").strip() if new_title else ""
+        if not ok or not clean_title or clean_title == section.title:
+            return
+        new_doc = self.editor_service.update_line(
+            self.document_state,
+            section.title_line_number,
+            clean_title,
+        )
+        self._commit_bulk_edit(
+            description=f"重命名章节：{section.title} -> {clean_title}",
+            new_document=new_doc,
+            focus_line=section.title_line_number,
+        )
+
+    def export_rules(self) -> None:
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "导出规则",
+            "novel_layout_rules.json",
+            "JSON 文件 (*.json)",
+        )
+        if not file_path:
+            return
+        try:
+            self.rule_store.export_to_file(file_path, self.rule_set)
+            self.statusBar().showMessage(f"已导出规则至：{file_path}")
+            QMessageBox.information(self, "导出成功", f"规则已成功导出至：\n{file_path}")
+        except Exception as exc:
+            QMessageBox.critical(self, "导出失败", f"写入文件时出错：\n{exc}")
+
+    def import_rules(self) -> None:
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "导入规则",
+            "",
+            "JSON 文件 (*.json)",
+        )
+        if not file_path:
+            return
+        try:
+            imported_rule_set = self.rule_store.import_from_file(file_path)
+        except Exception as exc:
+            QMessageBox.critical(self, "导入失败", f"读取或解析规则文件失败：\n{exc}")
+            return
+
+        total_count = (
+            len(imported_rule_set.chapter_rules)
+            + len(imported_rule_set.noise_rules)
+            + len(imported_rule_set.replace_rules)
+        )
+        if total_count == 0:
+            QMessageBox.warning(self, "导入提示", "文件中未找到有效的规则数据。")
+            return
+
+        reply = QMessageBox.question(
+            self,
+            "导入方式选择",
+            f"找到 {total_count} 条规则。\n\n"
+            "点击【Yes / 是】覆盖当前全部规则；\n"
+            "点击【No / 否】增量追加（自动跳过重复规则）。",
+            QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
+            QMessageBox.No,
+        )
+        if reply == QMessageBox.Cancel:
+            return
+
+        if reply == QMessageBox.Yes:
+            self.rule_set = imported_rule_set
+            self.rule_store.save(self.rule_set)
+            self.statusBar().showMessage(f"已覆盖导入 {total_count} 条规则")
+            if self.document_state.lines:
+                self.refresh_detection_results()
+            QMessageBox.information(self, "导入完成", f"已成功覆盖导入 {total_count} 条规则。")
+        else:
+            added = self.rule_store.merge_rules(self.rule_set, imported_rule_set)
+            self.rule_store.save(self.rule_set)
+            self.statusBar().showMessage(f"已增量导入 {added} 条规则")
+            if self.document_state.lines:
+                self.refresh_detection_results()
+            QMessageBox.information(self, "导入完成", f"增量导入完成，共新增 {added} 条规则。")
 
     def _commit_bulk_edit(
         self,

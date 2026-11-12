@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import json
+import re
+from pathlib import Path
 
 from core.app_paths import user_data_path
+from core.safe_regex import RegexSafetyError, compile_keyword, compile_pattern
 from models.rule_set import (
     NoiseAction,
     NoiseConfidence,
@@ -67,6 +70,8 @@ _DEFAULT_NOISE_RULES: list[dict] = [
         "enabled": True,
         "built_in": True,
         "description": "HTTP/HTTPS 网址",
+        "confidence": "medium",
+        "action": "remove_line",
     },
     {
         "kind": "regex",
@@ -74,6 +79,269 @@ _DEFAULT_NOISE_RULES: list[dict] = [
         "enabled": True,
         "built_in": True,
         "description": "www. 开头网址",
+        "confidence": "medium",
+        "action": "remove_line",
+    },
+    {
+        "kind": "regex",
+        "pattern": r"(?i)(?:笔趣阁|biquge|www\.biquge\w*\.\w+)",
+        "enabled": True,
+        "built_in": True,
+        "description": "笔趣阁相关推广与网址",
+        "confidence": "high",
+        "action": "remove_line",
+    },
+    {
+        "kind": "regex",
+        "pattern": r"(?i)(?:顶点小说|23us)",
+        "enabled": True,
+        "built_in": True,
+        "description": "顶点小说相关推广",
+        "confidence": "high",
+        "action": "remove_line",
+    },
+    {
+        "kind": "keyword",
+        "pattern": "飞卢小说网",
+        "enabled": True,
+        "built_in": True,
+        "description": "飞卢小说网",
+        "confidence": "high",
+        "action": "remove_line",
+    },
+    {
+        "kind": "regex",
+        "pattern": r"飘天文学|看书啦(?:网|\.com|\.net)|看书网|无错小说(?:网)?|全本小说网|铅笔小说",
+        "enabled": True,
+        "built_in": True,
+        "description": "常见小说网站名",
+        "confidence": "high",
+        "action": "remove_line",
+    },
+    {
+        "kind": "regex",
+        "pattern": r"(?i)本书(?:首发|来自|首发于).*?(?:起点|晋江|创世|纵横|17k)",
+        "enabled": True,
+        "built_in": True,
+        "description": "平台首发声明提示",
+        "confidence": "high",
+        "action": "remove_line",
+    },
+    {
+        "kind": "regex",
+        "pattern": r"天才一秒(?:记住|认准)|一秒记住",
+        "enabled": True,
+        "built_in": True,
+        "description": "“天才一秒记住”等口头广告",
+        "confidence": "high",
+        "action": "remove_line",
+    },
+    {
+        "kind": "regex",
+        "pattern": r"(?:最新章节|无错章节)(?:请访问|全文阅读|在线阅读|发布|更新)|[【\[（(]最快更新|(?:手机|站内|全网)?最快更新(?:章节|地址|小说|无弹窗|阅读|[:：])",
+        "enabled": True,
+        "built_in": True,
+        "description": "最新章节/最快更新套话",
+        "confidence": "high",
+        "action": "remove_line",
+    },
+    {
+        "kind": "regex",
+        "pattern": r"(?:请?牢记|记住|收藏)(?:本站)?(?:网址|域名|永久地址)",
+        "enabled": True,
+        "built_in": True,
+        "description": "收藏本站/牢记网址提示",
+        "confidence": "high",
+        "action": "remove_line",
+    },
+    {
+        "kind": "regex",
+        "pattern": r"无弹窗(?:免费)?阅读",
+        "enabled": True,
+        "built_in": True,
+        "description": "无弹窗免费阅读",
+        "confidence": "high",
+        "action": "remove_line",
+    },
+    {
+        "kind": "regex",
+        "pattern": r"(?i)(?:(?:关注|添加|加)?(?:微信|威信)(?:公众号|搜一搜|搜索|号)[:：]?\s*[a-zA-Z0-9_]{3,30}|(?:关注|添加|加)(?:微信|威信)[:：]?\s*[a-zA-Z0-9_]{3,30}|微信[:：]\s*[a-zA-Z][a-zA-Z0-9_]{4,29})",
+        "enabled": True,
+        "built_in": True,
+        "description": "微信公众号/威信号",
+        "confidence": "high",
+        "action": "remove_line",
+    },
+    {
+        "kind": "regex",
+        "pattern": r"(?:加群|交流群|书友群|粉丝群|官方群|扣扣群|QQ群)[:：]?\s*\d{5,12}",
+        "enabled": True,
+        "built_in": True,
+        "description": "QQ群/书友群号",
+        "confidence": "high",
+        "action": "remove_line",
+    },
+    {
+        "kind": "regex",
+        "pattern": r"(?:关注|敬请关注)(?:微信|微博|头条)",
+        "enabled": True,
+        "built_in": True,
+        "description": "关注微博/头条",
+        "confidence": "high",
+        "action": "remove_line",
+    },
+    {
+        "kind": "regex",
+        "pattern": r"(?i)(?:关注|添加|加)?卫星号[:：]?\s*[a-zA-Z][a-zA-Z0-9_\-]{4,29}|(?:关注|添加|加)卫星[:：]?\s*[a-zA-Z0-9_\-]+",
+        "enabled": True,
+        "built_in": True,
+        "description": "卫星号谐音引流",
+        "confidence": "high",
+        "action": "remove_line",
+    },
+    {
+        "kind": "regex",
+        "pattern": r"(?:下载\s*)?(?:爱阅小说|追书神器|掌阅|番茄小说|七猫|书旗)\s*(?:APP|客户端)|下载\s*(?:爱阅小说|追书神器|掌阅|番茄小说|七猫|书旗)",
+        "enabled": True,
+        "built_in": True,
+        "description": "小说阅读APP推广",
+        "confidence": "high",
+        "action": "remove_line",
+    },
+    {
+        "kind": "regex",
+        "pattern": r"(?:手机|客户端|APP)(?:用户)?(?:请)?(?:访问|浏览|阅读|免费看)",
+        "enabled": True,
+        "built_in": True,
+        "description": "手机/客户端访问提示",
+        "confidence": "high",
+        "action": "remove_line",
+    },
+    {
+        "kind": "regex",
+        "pattern": r"下载(?:本书|本站|最新)?(?:APP|客户端)",
+        "enabled": True,
+        "built_in": True,
+        "description": "下载客户端/APP",
+        "confidence": "high",
+        "action": "remove_line",
+    },
+    {
+        "kind": "regex",
+        "pattern": r"本章未完[，,]?请?点击下一页继续阅读",
+        "enabled": True,
+        "built_in": True,
+        "description": "本章未完点击下一页",
+        "confidence": "high",
+        "action": "remove_line",
+    },
+    {
+        "kind": "regex",
+        "pattern": r"加入书签[，,]?方便(?:下次)?阅读",
+        "enabled": True,
+        "built_in": True,
+        "description": "加入书签提示",
+        "confidence": "high",
+        "action": "remove_line",
+    },
+    {
+        "kind": "regex",
+        "pattern": r"(?:求|投)(?:推荐票|月票|打赏|鲜花|评价票|催更)",
+        "enabled": True,
+        "built_in": True,
+        "description": "求月票/打赏/推荐票套话",
+        "confidence": "high",
+        "action": "remove_line",
+    },
+    {
+        "kind": "regex",
+        "pattern": r"^[（(【\[]?(?:本章完|全文完)[）)】\]]?$",
+        "enabled": True,
+        "built_in": True,
+        "description": "本章完/全文完单行标记",
+        "confidence": "high",
+        "action": "remove_line",
+    },
+    {
+        "kind": "regex",
+        "pattern": r"^(?:翻页|请翻页|上一页|下一页|返回目录|返回书架)$",
+        "enabled": True,
+        "built_in": True,
+        "description": "翻页/目录导航单行",
+        "confidence": "medium",
+        "action": "remove_line",
+    },
+    {
+        "kind": "regex",
+        "pattern": r"【[^】]*(?:顶点|笔趣阁|全本小说网|飞卢小说网|无错小说|看书网|免费阅读|最快更新|更新最快(?:章节|小说|阅读|无弹窗)|下载(?:APP|客户端|电子书|全集)|无弹窗|关注(?:微信|公众号|微博|头条)|公众号|加群)[^】]*】",
+        "enabled": True,
+        "built_in": True,
+        "description": "方括号【...】夹带广告片段",
+        "confidence": "high",
+        "action": "remove_match",
+    },
+    {
+        "kind": "regex",
+        "pattern": r"（[^）]*(?:顶点|笔趣阁|全本小说网|飞卢小说网|无错小说|看书网|免费阅读|最快更新|更新最快(?:章节|小说|阅读|无弹窗)|下载(?:APP|客户端|电子书|全集)|无弹窗|关注(?:微信|公众号|微博|头条)|公众号|加群)[^）]*）",
+        "enabled": True,
+        "built_in": True,
+        "description": "中文圆括号（...）夹带广告片段",
+        "confidence": "high",
+        "action": "remove_match",
+    },
+    {
+        "kind": "regex",
+        "pattern": r"\([^\)]*(?:顶点|笔趣阁|全本小说网|飞卢小说网|无错小说|看书网|免费阅读|最快更新|更新最快(?:章节|小说|阅读|无弹窗)|下载(?:APP|客户端|电子书|全集)|无弹窗|关注(?:微信|公众号|微博|头条)|公众号|加群)[^\)]*\)",
+        "enabled": True,
+        "built_in": True,
+        "description": "英文圆括号(...)夹带广告片段",
+        "confidence": "high",
+        "action": "remove_match",
+    },
+    {
+        "kind": "regex",
+        "pattern": r"\[[^\]]*(?:顶点|笔趣阁|全本小说网|飞卢小说网|无错小说|看书网|免费阅读|最快更新|更新最快(?:章节|小说|阅读|无弹窗)|下载(?:APP|客户端|电子书|全集)|无弹窗|关注(?:微信|公众号|微博|头条)|公众号|加群)[^\]]*\]",
+        "enabled": True,
+        "built_in": True,
+        "description": "英文方括号[...]夹带广告片段",
+        "confidence": "high",
+        "action": "remove_match",
+    },
+    {
+        "kind": "regex",
+        "pattern": r"(?i)(?:[（(【\[]\s*)?(?<![a-zA-Z0-9])PS[:：][^）)】\]\n]*(?:[）)】\]])?",
+        "enabled": True,
+        "built_in": True,
+        "description": "句末或行内 PS 备注",
+        "confidence": "medium",
+        "action": "remove_match",
+    },
+    {
+        "kind": "regex",
+        "pattern": r"(?<![a-zA-Z0-9])(?:wap|m|bbs|novel|book)\.[a-zA-Z0-9\-]+\.[a-zA-Z]{2,6}(?![a-zA-Z0-9])",
+        "enabled": True,
+        "built_in": True,
+        "description": "移动版或论坛子域名",
+        "confidence": "high",
+        "action": "remove_line",
+    },
+    {
+        "kind": "regex",
+        "pattern": r"(?<![a-zA-Z0-9])[a-zA-Z0-9\-]{3,25}\.(?:com|cn|net|org|cc|me|xyz|vip|top|la|app|pw|info|co)(?![a-zA-Z0-9])",
+        "enabled": False,
+        "built_in": True,
+        "description": "各类常见后缀网址（默认关闭，按需启用）",
+        "confidence": "medium",
+        "action": "remove_line",
+    },
+    {
+        "kind": "regex",
+        "pattern": r"(?:txt|epub|pdf)(?:全集|精校)?(?:电子书)?下载",
+        "enabled": True,
+        "built_in": True,
+        "description": "TXT/EPUB 电子书下载字样",
+        "confidence": "high",
+        "action": "remove_line",
     },
 ]
 
@@ -195,6 +463,93 @@ def _default_rule_set() -> RuleSet:
 
 
 class RuleStore:
+    def to_dict(self, rule_set: RuleSet) -> dict:
+        return {
+            "chapter_rules": [_rule_to_dict(r) for r in rule_set.chapter_rules],
+            "noise_rules": [_rule_to_dict(r, include_noise_settings=True) for r in rule_set.noise_rules],
+            "replace_rules": [_replace_rule_to_dict(r) for r in rule_set.replace_rules],
+        }
+
+    def from_dict(self, data: dict) -> RuleSet:
+        if not isinstance(data, dict):
+            raise ValueError("规则文件内容格式不正确（必须为 JSON 对象）。")
+
+        def _is_valid_scan_rule(rule: ScanRule) -> bool:
+            if not rule.pattern or not rule.pattern.strip():
+                return False
+            try:
+                if rule.kind == "keyword":
+                    compile_keyword(rule.pattern, re.IGNORECASE)
+                else:
+                    compile_pattern(rule.pattern, re.IGNORECASE)
+                return True
+            except (RegexSafetyError, re.error):
+                return False
+
+        def _is_valid_replace_rule(rule: ReplaceRule) -> bool:
+            if not rule.pattern or not rule.pattern.strip():
+                return False
+            try:
+                compile_pattern(rule.pattern, re.IGNORECASE)
+                return True
+            except (RegexSafetyError, re.error):
+                return False
+
+        return RuleSet(
+            chapter_rules=[
+                rule
+                for d in data.get("chapter_rules", [])
+                if isinstance(d, dict) and _is_valid_scan_rule(rule := _rule_from_dict(d))
+            ],
+            noise_rules=[
+                rule
+                for d in data.get("noise_rules", [])
+                if isinstance(d, dict) and _is_valid_scan_rule(rule := _rule_from_dict(d))
+            ],
+            replace_rules=[
+                rule
+                for d in data.get("replace_rules", [])
+                if isinstance(d, dict) and _is_valid_replace_rule(rule := _replace_rule_from_dict(d))
+            ],
+        )
+
+    def export_to_file(self, file_path: str | Path, rule_set: RuleSet) -> None:
+        data = self.to_dict(rule_set)
+        path = Path(file_path)
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def import_from_file(self, file_path: str | Path) -> RuleSet:
+        path = Path(file_path)
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return self.from_dict(data)
+
+    def merge_rules(self, target: RuleSet, incoming: RuleSet) -> int:
+        """Merge incoming rules into target RuleSet in-place without duplicates.
+
+        Returns the number of rules added.
+        """
+        existing_ch = {(r.kind, r.pattern) for r in target.chapter_rules}
+        existing_no = {(r.kind, r.pattern) for r in target.noise_rules}
+        existing_re = {r.pattern for r in target.replace_rules}
+
+        added = 0
+        for r in incoming.chapter_rules:
+            if (r.kind, r.pattern) not in existing_ch:
+                target.chapter_rules.append(r)
+                existing_ch.add((r.kind, r.pattern))
+                added += 1
+        for r in incoming.noise_rules:
+            if (r.kind, r.pattern) not in existing_no:
+                target.noise_rules.append(r)
+                existing_no.add((r.kind, r.pattern))
+                added += 1
+        for r in incoming.replace_rules:
+            if r.pattern not in existing_re:
+                target.replace_rules.append(r)
+                existing_re.add(r.pattern)
+                added += 1
+        return added
+
     def load(self) -> RuleSet:
         if not _RULES_PATH.exists():
             return _default_rule_set()
@@ -205,19 +560,27 @@ class RuleStore:
                 # Existing rules.json without replace_rules: seed with defaults
                 replace_rules = [_replace_rule_from_dict(d) for d in _DEFAULT_REPLACE_RULES]
             else:
-                replace_rules = [_replace_rule_from_dict(d) for d in replace_rules_data]
+                replace_rules = [
+                    _replace_rule_from_dict(d)
+                    for d in replace_rules_data
+                    if isinstance(d, dict)
+                ]
             return RuleSet(
-                chapter_rules=[_rule_from_dict(d) for d in data.get("chapter_rules", [])],
-                noise_rules=[_rule_from_dict(d) for d in data.get("noise_rules", [])],
+                chapter_rules=[
+                    _rule_from_dict(d)
+                    for d in data.get("chapter_rules", [])
+                    if isinstance(d, dict)
+                ],
+                noise_rules=[
+                    _rule_from_dict(d)
+                    for d in data.get("noise_rules", [])
+                    if isinstance(d, dict)
+                ],
                 replace_rules=replace_rules,
             )
         except Exception:
             return _default_rule_set()
 
     def save(self, rule_set: RuleSet) -> None:
-        data = {
-            "chapter_rules": [_rule_to_dict(r) for r in rule_set.chapter_rules],
-            "noise_rules": [_rule_to_dict(r, include_noise_settings=True) for r in rule_set.noise_rules],
-            "replace_rules": [_replace_rule_to_dict(r) for r in rule_set.replace_rules],
-        }
+        data = self.to_dict(rule_set)
         _RULES_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")

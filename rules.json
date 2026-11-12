@@ -70,6 +70,267 @@
       "description": "特殊符号",
       "confidence": "low",
       "action": "remove_line"
+    },
+    {
+      "kind": "regex",
+      "pattern": "(?i)(?:笔趣阁|biquge|www\\.biquge\\w*\\.\\w+)",
+      "enabled": true,
+      "built_in": true,
+      "description": "笔趣阁相关推广与网址",
+      "confidence": "high",
+      "action": "remove_line"
+    },
+    {
+      "kind": "regex",
+      "pattern": "(?i)(?:顶点小说|23us)",
+      "enabled": true,
+      "built_in": true,
+      "description": "顶点小说相关推广",
+      "confidence": "high",
+      "action": "remove_line"
+    },
+    {
+      "kind": "keyword",
+      "pattern": "飞卢小说网",
+      "enabled": true,
+      "built_in": true,
+      "description": "飞卢小说网",
+      "confidence": "high",
+      "action": "remove_line"
+    },
+    {
+      "kind": "regex",
+      "pattern": "飘天文学|看书啦(?:网|\\.com|\\.net)|看书网|无错小说(?:网)?|全本小说网|铅笔小说",
+      "enabled": true,
+      "built_in": true,
+      "description": "常见小说网站名",
+      "confidence": "high",
+      "action": "remove_line"
+    },
+    {
+      "kind": "regex",
+      "pattern": "(?i)本书(?:首发|来自|首发于).*?(?:起点|晋江|创世|纵横|17k)",
+      "enabled": true,
+      "built_in": true,
+      "description": "平台首发声明提示",
+      "confidence": "high",
+      "action": "remove_line"
+    },
+    {
+      "kind": "regex",
+      "pattern": "天才一秒(?:记住|认准)|一秒记住",
+      "enabled": true,
+      "built_in": true,
+      "description": "“天才一秒记住”等口头广告",
+      "confidence": "high",
+      "action": "remove_line"
+    },
+    {
+      "kind": "regex",
+      "pattern": "(?:最新章节|无错章节)(?:请访问|全文阅读|在线阅读|发布|更新)|[【\\[（(]最快更新|(?:手机|站内|全网)?最快更新(?:章节|地址|小说|无弹窗|阅读|[:：])",
+      "enabled": true,
+      "built_in": true,
+      "description": "最新章节/最快更新套话",
+      "confidence": "high",
+      "action": "remove_line"
+    },
+    {
+      "kind": "regex",
+      "pattern": "(?:请?牢记|记住|收藏)(?:本站)?(?:网址|域名|永久地址)",
+      "enabled": true,
+      "built_in": true,
+      "description": "收藏本站/牢记网址提示",
+      "confidence": "high",
+      "action": "remove_line"
+    },
+    {
+      "kind": "regex",
+      "pattern": "无弹窗(?:免费)?阅读",
+      "enabled": true,
+      "built_in": true,
+      "description": "无弹窗免费阅读",
+      "confidence": "high",
+      "action": "remove_line"
+    },
+    {
+      "kind": "regex",
+      "pattern": "(?i)(?:(?:关注|添加|加)?(?:微信|威信)(?:公众号|搜一搜|搜索|号)[:：]?\\s*[a-zA-Z0-9_]{3,30}|(?:关注|添加|加)(?:微信|威信)[:：]?\\s*[a-zA-Z0-9_]{3,30}|微信[:：]\\s*[a-zA-Z][a-zA-Z0-9_]{4,29})",
+      "enabled": true,
+      "built_in": true,
+      "description": "微信公众号/威信号",
+      "confidence": "high",
+      "action": "remove_line"
+    },
+    {
+      "kind": "regex",
+      "pattern": "(?:加群|交流群|书友群|粉丝群|官方群|扣扣群|QQ群)[:：]?\\s*\\d{5,12}",
+      "enabled": true,
+      "built_in": true,
+      "description": "QQ群/书友群号",
+      "confidence": "high",
+      "action": "remove_line"
+    },
+    {
+      "kind": "regex",
+      "pattern": "(?:关注|敬请关注)(?:微信|微博|头条)",
+      "enabled": true,
+      "built_in": true,
+      "description": "关注微博/头条",
+      "confidence": "high",
+      "action": "remove_line"
+    },
+    {
+      "kind": "regex",
+      "pattern": "(?i)(?:关注|添加|加)?卫星号[:：]?\\s*[a-zA-Z][a-zA-Z0-9_\\-]{4,29}|(?:关注|添加|加)卫星[:：]?\\s*[a-zA-Z0-9_\\-]+",
+      "enabled": true,
+      "built_in": true,
+      "description": "卫星号谐音引流",
+      "confidence": "high",
+      "action": "remove_line"
+    },
+    {
+      "kind": "regex",
+      "pattern": "(?:下载\\s*)?(?:爱阅小说|追书神器|掌阅|番茄小说|七猫|书旗)\\s*(?:APP|客户端)|下载\\s*(?:爱阅小说|追书神器|掌阅|番茄小说|七猫|书旗)",
+      "enabled": true,
+      "built_in": true,
+      "description": "小说阅读APP推广",
+      "confidence": "high",
+      "action": "remove_line"
+    },
+    {
+      "kind": "regex",
+      "pattern": "(?:手机|客户端|APP)(?:用户)?(?:请)?(?:访问|浏览|阅读|免费看)",
+      "enabled": true,
+      "built_in": true,
+      "description": "手机/客户端访问提示",
+      "confidence": "high",
+      "action": "remove_line"
+    },
+    {
+      "kind": "regex",
+      "pattern": "下载(?:本书|本站|最新)?(?:APP|客户端)",
+      "enabled": true,
+      "built_in": true,
+      "description": "下载客户端/APP",
+      "confidence": "high",
+      "action": "remove_line"
+    },
+    {
+      "kind": "regex",
+      "pattern": "本章未完[，,]?请?点击下一页继续阅读",
+      "enabled": true,
+      "built_in": true,
+      "description": "本章未完点击下一页",
+      "confidence": "high",
+      "action": "remove_line"
+    },
+    {
+      "kind": "regex",
+      "pattern": "加入书签[，,]?方便(?:下次)?阅读",
+      "enabled": true,
+      "built_in": true,
+      "description": "加入书签提示",
+      "confidence": "high",
+      "action": "remove_line"
+    },
+    {
+      "kind": "regex",
+      "pattern": "(?:求|投)(?:推荐票|月票|打赏|鲜花|评价票|催更)",
+      "enabled": true,
+      "built_in": true,
+      "description": "求月票/打赏/推荐票套话",
+      "confidence": "high",
+      "action": "remove_line"
+    },
+    {
+      "kind": "regex",
+      "pattern": "^[（(【\\[]?(?:本章完|全文完)[）)】\\]]?$",
+      "enabled": true,
+      "built_in": true,
+      "description": "本章完/全文完单行标记",
+      "confidence": "high",
+      "action": "remove_line"
+    },
+    {
+      "kind": "regex",
+      "pattern": "^(?:翻页|请翻页|上一页|下一页|返回目录|返回书架)$",
+      "enabled": true,
+      "built_in": true,
+      "description": "翻页/目录导航单行",
+      "confidence": "medium",
+      "action": "remove_line"
+    },
+    {
+      "kind": "regex",
+      "pattern": "【[^】]*(?:顶点|笔趣阁|全本小说网|飞卢小说网|无错小说|看书网|免费阅读|最快更新|更新最快(?:章节|小说|阅读|无弹窗)|下载(?:APP|客户端|电子书|全集)|无弹窗|关注(?:微信|公众号|微博|头条)|公众号|加群)[^】]*】",
+      "enabled": true,
+      "built_in": true,
+      "description": "方括号【...】夹带广告片段",
+      "confidence": "high",
+      "action": "remove_match"
+    },
+    {
+      "kind": "regex",
+      "pattern": "（[^）]*(?:顶点|笔趣阁|全本小说网|飞卢小说网|无错小说|看书网|免费阅读|最快更新|更新最快(?:章节|小说|阅读|无弹窗)|下载(?:APP|客户端|电子书|全集)|无弹窗|关注(?:微信|公众号|微博|头条)|公众号|加群)[^）]*）",
+      "enabled": true,
+      "built_in": true,
+      "description": "中文圆括号（...）夹带广告片段",
+      "confidence": "high",
+      "action": "remove_match"
+    },
+    {
+      "kind": "regex",
+      "pattern": "\\([^\\)]*(?:顶点|笔趣阁|全本小说网|飞卢小说网|无错小说|看书网|免费阅读|最快更新|更新最快(?:章节|小说|阅读|无弹窗)|下载(?:APP|客户端|电子书|全集)|无弹窗|关注(?:微信|公众号|微博|头条)|公众号|加群)[^\\)]*\\)",
+      "enabled": true,
+      "built_in": true,
+      "description": "英文圆括号(...)夹带广告片段",
+      "confidence": "high",
+      "action": "remove_match"
+    },
+    {
+      "kind": "regex",
+      "pattern": "\\[[^\\]]*(?:顶点|笔趣阁|全本小说网|飞卢小说网|无错小说|看书网|免费阅读|最快更新|更新最快(?:章节|小说|阅读|无弹窗)|下载(?:APP|客户端|电子书|全集)|无弹窗|关注(?:微信|公众号|微博|头条)|公众号|加群)[^\\]]*\\]",
+      "enabled": true,
+      "built_in": true,
+      "description": "英文方括号[...]夹带广告片段",
+      "confidence": "high",
+      "action": "remove_match"
+    },
+    {
+      "kind": "regex",
+      "pattern": "(?i)(?:[（(【\\[]\\s*)?(?<![a-zA-Z0-9])PS[:：][^）)】\\]\\n]*(?:[）)】\\]])?",
+      "enabled": true,
+      "built_in": true,
+      "description": "句末或行内 PS 备注",
+      "confidence": "medium",
+      "action": "remove_match"
+    },
+    {
+      "kind": "regex",
+      "pattern": "(?<![a-zA-Z0-9])(?:wap|m|bbs|novel|book)\\.[a-zA-Z0-9\\-]+\\.[a-zA-Z]{2,6}(?![a-zA-Z0-9])",
+      "enabled": true,
+      "built_in": true,
+      "description": "移动版或论坛子域名",
+      "confidence": "high",
+      "action": "remove_line"
+    },
+    {
+      "kind": "regex",
+      "pattern": "(?<![a-zA-Z0-9])[a-zA-Z0-9\\-]{3,25}\\.(?:com|cn|net|org|cc|me|xyz|vip|top|la|app|pw|info|co)(?![a-zA-Z0-9])",
+      "enabled": false,
+      "built_in": true,
+      "description": "各类常见后缀网址（默认关闭，按需启用）",
+      "confidence": "medium",
+      "action": "remove_line"
+    },
+    {
+      "kind": "regex",
+      "pattern": "(?:txt|epub|pdf)(?:全集|精校)?(?:电子书)?下载",
+      "enabled": true,
+      "built_in": true,
+      "description": "TXT/EPUB 电子书下载字样",
+      "confidence": "high",
+      "action": "remove_line"
     }
   ],
   "replace_rules": [

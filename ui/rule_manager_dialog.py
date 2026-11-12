@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 
 from PySide6.QtCore import Qt, QTimer
@@ -7,6 +8,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
     QDialogButtonBox,
+    QFileDialog,
     QFormLayout,
     QHBoxLayout,
     QHeaderView,
@@ -23,6 +25,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
 )
 
+from core.rule_store import RuleStore
 from models.rule_set import NoiseAction, NoiseConfidence, ReplaceRule, RuleSet, ScanRule
 from core.safe_regex import RegexSafetyError, compile_keyword, compile_pattern
 from ui import tokens
@@ -287,6 +290,34 @@ class _RuleTab(QWidget):
 
         self._populate(rules)
         self._on_selection_changed()
+
+    def set_rules(self, rules: list[ScanRule]) -> None:
+        self._populate(rules)
+        self._on_selection_changed()
+
+    def append_rules_dedup(self, rules: list[ScanRule]) -> int:
+        existing = {
+            (
+                self._table.item(r, _COL_KIND).data(Qt.UserRole)
+                if self._table.item(r, _COL_KIND)
+                else "regex",
+                self._table.item(r, _COL_PATTERN).text()
+                if self._table.item(r, _COL_PATTERN)
+                else "",
+            )
+            for r in range(self._table.rowCount())
+        }
+        added = 0
+        for rule in rules:
+            key = (rule.kind, rule.pattern)
+            if key not in existing:
+                self._append_row(rule)
+                existing.add(key)
+                added += 1
+        if added > 0:
+            self._table.selectRow(self._table.rowCount() - 1)
+            self._on_selection_changed()
+        return added
 
     # ------------------------------------------------------------------
     # Public
@@ -749,6 +780,28 @@ class _ReplaceRuleTab(QWidget):
         for rule in rules:
             self._append_row(rule)
 
+    def set_rules(self, rules: list[ReplaceRule]) -> None:
+        self._populate(rules)
+        self._on_selection_changed()
+
+    def append_rules_dedup(self, rules: list[ReplaceRule]) -> int:
+        existing = {
+            self._table.item(r, _REPLACE_COL_PATTERN).text()
+            if self._table.item(r, _REPLACE_COL_PATTERN)
+            else ""
+            for r in range(self._table.rowCount())
+        }
+        added = 0
+        for rule in rules:
+            if rule.pattern not in existing:
+                self._append_row(rule)
+                existing.add(rule.pattern)
+                added += 1
+        if added > 0:
+            self._table.selectRow(self._table.rowCount() - 1)
+            self._on_selection_changed()
+        return added
+
 
 class RuleManagerDialog(QDialog):
 
@@ -777,13 +830,28 @@ class RuleManagerDialog(QDialog):
         self._tabs.addTab(self._replace_tab, "替换规则")
         layout.addWidget(self._tabs, 1)
 
-        # Buttons
+        # Bottom row with Import, Export and standard dialog buttons
+        bottom_row = QHBoxLayout()
+        self._import_button = QPushButton("导入规则...")
+        self._import_button.setToolTip("从 JSON 文件导入规则")
+        self._import_button.clicked.connect(self._on_import)
+        bottom_row.addWidget(self._import_button)
+
+        self._export_button = QPushButton("导出规则...")
+        self._export_button.setToolTip("将当前所有规则导出为 JSON 文件备份")
+        self._export_button.clicked.connect(self._on_export)
+        bottom_row.addWidget(self._export_button)
+
+        bottom_row.addStretch(1)
+
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         buttons.button(QDialogButtonBox.Save).setText("保存")
         buttons.button(QDialogButtonBox.Cancel).setText("取消")
         buttons.accepted.connect(self._on_save)
         buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        bottom_row.addWidget(buttons)
+
+        layout.addLayout(bottom_row)
 
         if suggested_noise_rule is not None:
             QTimer.singleShot(0, lambda: self._open_suggested_noise_rule(suggested_noise_rule))
@@ -791,6 +859,73 @@ class RuleManagerDialog(QDialog):
     @property
     def rule_set(self) -> RuleSet:
         return self._rule_set
+
+    def _on_export(self) -> None:
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "导出规则",
+            "novel_layout_rules.json",
+            "JSON 文件 (*.json)",
+        )
+        if not file_path:
+            return
+        rules = RuleSet(
+            chapter_rules=self._chapter_tab.get_rules(),
+            noise_rules=self._noise_tab.get_rules(),
+            replace_rules=self._replace_tab.get_rules(),
+        )
+        try:
+            RuleStore().export_to_file(file_path, rules)
+            QMessageBox.information(self, "导出成功", f"规则已成功导出至：\n{file_path}")
+        except Exception as exc:
+            QMessageBox.critical(self, "导出失败", f"写入文件时出错：\n{exc}")
+
+    def _on_import(self) -> None:
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "导入规则",
+            "",
+            "JSON 文件 (*.json)",
+        )
+        if not file_path:
+            return
+        try:
+            imported = RuleStore().import_from_file(file_path)
+        except Exception as exc:
+            QMessageBox.critical(self, "导入失败", f"读取或解析规则文件失败：\n{exc}")
+            return
+        total_count = len(imported.chapter_rules) + len(imported.noise_rules) + len(imported.replace_rules)
+        if total_count == 0:
+            QMessageBox.warning(self, "导入提示", "文件中未找到有效的规则数据。")
+            return
+
+        reply = QMessageBox.question(
+            self,
+            "导入方式选择",
+            f"找到 {total_count} 条规则。\n\n"
+            "点击【Yes / 是】覆盖当前全部规则；\n"
+            "点击【No / 否】增量追加（自动跳过重复规则）。",
+            QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
+            QMessageBox.No,
+        )
+        if reply == QMessageBox.Cancel:
+            return
+
+        if reply == QMessageBox.Yes:
+            self._chapter_tab.set_rules(imported.chapter_rules)
+            self._noise_tab.set_rules(imported.noise_rules)
+            self._replace_tab.set_rules(imported.replace_rules)
+            QMessageBox.information(self, "导入完成", f"已成功覆盖导入 {total_count} 条规则。\n点击“保存”以生效应用。")
+        else:
+            added_ch = self._chapter_tab.append_rules_dedup(imported.chapter_rules)
+            added_no = self._noise_tab.append_rules_dedup(imported.noise_rules)
+            added_re = self._replace_tab.append_rules_dedup(imported.replace_rules)
+            total_added = added_ch + added_no + added_re
+            QMessageBox.information(
+                self,
+                "导入完成",
+                f"增量导入完成，共新增 {total_added} 条规则（跳过已存在的规则）。\n点击“保存”以生效应用。",
+            )
 
     def _on_save(self) -> None:
         self._rule_set = RuleSet(
