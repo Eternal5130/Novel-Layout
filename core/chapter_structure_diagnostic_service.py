@@ -3,47 +3,26 @@ from __future__ import annotations
 import re
 from statistics import median
 
+from core.chinese_numerals import cn2int
 from core.editor_service import ChapterSection
 from models.diagnostic_item import DiagnosticCategory, DiagnosticItem, DiagnosticSeverity
 from models.document_state import DocumentState
 from models.review_item import DetectionItem, DetectionKind, DetectionStatus
 
-_CN_DIGIT_MAP = {
-    "零": 0,
-    "〇": 0,
-    "一": 1,
-    "二": 2,
-    "两": 2,
-    "三": 3,
-    "四": 4,
-    "五": 5,
-    "六": 6,
-    "七": 7,
-    "八": 8,
-    "九": 9,
-    "十": 10,
-    "百": 100,
-    "千": 1000,
-    "万": 10000,
-    "壹": 1,
-    "贰": 2,
-    "叁": 3,
-    "肆": 4,
-    "伍": 5,
-    "陆": 6,
-    "柒": 7,
-    "捌": 8,
-    "玖": 9,
-    "拾": 10,
-    "佰": 100,
-    "仟": 1000,
-}
-
 _NUMBER_PATTERNS = (
-    re.compile(r"第([零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟\d]{1,8})[章节回]"),
-    re.compile(r"^[\s　]*(\d{1,5})[\s　]*[.．、:：,_—-]"),
-    re.compile(r"^[\s　]*(?:chapter|episode|part|section|no[.、]?)\s*(\d{1,5})\b", re.IGNORECASE),
+    re.compile(r"^[\s　]*(\d{1,5})[\s　]*[.．、·:：,_—-]"),
+    re.compile(r"^[\s　]*([零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]{1,6})[.．、·:：_—-]"),
+    re.compile(r"^[\s　]*[【（(\[「]([零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟\d]{1,6})[】）)\]」]"),
+    re.compile(
+        r"^[\s　]*(?:vol(?:ume)?[.、]?\s*\d+\s+)?"
+        r"(?:chapter|ch[.、]?|episode|ep[.、]?|part|section|act|extra|no[.、]?)\s*"
+        r"(\d{1,5}|(?=[ivxlcdm])m{0,3}(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3}))\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"第([零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟\d]{1,8})[章节回话幕折]"),
 )
+
+_ROMAN_VALUES = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100, "D": 500, "M": 1000}
 
 _WEAK_TITLE_PATTERNS = (
     re.compile(r"^[\s　]*(?:序章|楔子|引子|尾声|终章|番外|后记|前言)(?:[\s　:：·、._—-].*)?$"),
@@ -259,38 +238,43 @@ class ChapterStructureDiagnosticService:
         return candidates
 
     @staticmethod
-    def _extract_number(title: str) -> int | None:
-        for pattern in _NUMBER_PATTERNS:
-            match = pattern.search(title.strip())
-            if not match:
-                continue
-            raw = match.group(1)
-            if raw.isdigit():
-                return int(raw)
-            return ChapterStructureDiagnosticService._cn2int(raw)
-        return None
-
-    @staticmethod
-    def _cn2int(raw: str) -> int | None:
-        if not raw or not all(ch in _CN_DIGIT_MAP for ch in raw):
+    def _roman_to_int(raw: str) -> int | None:
+        upper = raw.upper()
+        if not upper or not all(ch in _ROMAN_VALUES for ch in upper):
             return None
         total = 0
-        section = 0
-        for ch in raw:
-            value = _CN_DIGIT_MAP[ch]
-            if value < 10:
-                section = section * 10 + value
+        prev = 0
+        for ch in reversed(upper):
+            value = _ROMAN_VALUES[ch]
+            if value < prev:
+                total -= value
             else:
-                if section == 0:
-                    section = 1
-                total += section * value
-                section = 0
-        total += section
+                total += value
+                prev = value
         return total if total > 0 else None
 
     @staticmethod
+    def _extract_number(title: str) -> int | None:
+        stripped = title.strip()
+        for pattern in _NUMBER_PATTERNS:
+            match = pattern.search(stripped)
+            if not match:
+                continue
+            raw = match.group(1)
+            if raw.isdecimal():
+                return int(raw)
+            cn_value = cn2int(raw, allow_zero=True)
+            if cn_value is not None:
+                return cn_value
+            return ChapterStructureDiagnosticService._roman_to_int(raw)
+        return None
+
+    @staticmethod
     def _looks_like_special_boundary(title: str) -> bool:
-        return any(token in title for token in ("番外", "外传", "新卷", "卷", "部", "序章", "楔子"))
+        return any(
+            token in title
+            for token in ("番外", "外传", "特别篇", "间章", "幕间", "大结局", "终幕", "新卷", "卷", "部", "序章", "楔子")
+        )
 
     @staticmethod
     def _section_word_count(document: DocumentState, section: ChapterSection) -> int:

@@ -237,3 +237,50 @@ def test_formatting_preserves_punctuation_but_explicit_replacements_still_work()
         _document("中文逗号后文"), [], options,
         replace_rules=[ReplaceRule(pattern="逗号", replacement=", ")],
     ).text == "　　中文, 后文"
+
+
+def test_apply_removes_obfuscated_inline_noise_using_mapped_raw_span() -> None:
+    raw_line = "她继续往前走（笔\u200b趣\u200b阁最快更新）没有回头。"
+    document = _document(raw_line)
+    detection = _noise(
+        1,
+        raw_line,
+        pattern=r"（[^）]*笔趣阁[^）]*）",
+        action=NoiseAction.REMOVE_MATCH,
+    )
+    detection.rule_kind = "regex"
+
+    processed = LayoutProcessor().apply(
+        document=document,
+        detections=[detection],
+        options=LayoutOptions(),
+    )
+
+    assert processed.text == "　　她继续往前走没有回头。"
+    assert [(item.source_line_number, item.removed_text) for item in processed.inline_removals] == [
+        (1, "（笔\u200b趣\u200b阁最快更新）")
+    ]
+
+
+def test_apply_removes_both_plain_and_obfuscated_inline_noise_on_same_line() -> None:
+    raw_line = "她继续往前走（笔\u200b趣\u200b阁最快更新）和（笔趣阁）结束。"
+    document = _document(raw_line)
+    detection = _noise(
+        1,
+        raw_line,
+        pattern=r"（[^）]*笔趣阁[^）]*）",
+        action=NoiseAction.REMOVE_MATCH,
+    )
+    detection.rule_kind = "regex"
+
+    processed = LayoutProcessor().apply(
+        document=document,
+        detections=[detection],
+        options=LayoutOptions(),
+    )
+
+    assert processed.text == "　　她继续往前走和结束。"
+    assert [item.removed_text for item in processed.inline_removals] == [
+        "（笔趣阁）",
+        "（笔\u200b趣\u200b阁最快更新）",
+    ]

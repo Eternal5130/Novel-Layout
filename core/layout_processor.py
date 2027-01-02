@@ -10,6 +10,7 @@ from core.safe_regex import RegexSafetyError, compile_keyword, compile_pattern
 from core.text_normalizer import (
     apply_compiled_replace_rules,
     compile_replace_rules,
+    normalize_for_noise_scan_with_map,
     normalize_line,
 )
 from models.document_state import DocumentState
@@ -169,10 +170,37 @@ class LayoutProcessor:
         # stripped source keeps anchored rules consistent; layout strips outer
         # whitespace later in the pipeline as well.
         candidate = raw_line.strip()
-        matches = [match.group(0) for match in compiled.finditer(candidate) if match.group(0)]
-        if not matches:
-            return raw_line, []
-        return compiled.sub("", candidate), matches
+        raw_matches = [match.group(0) for match in compiled.finditer(candidate) if match.group(0)]
+        removed: list[str] = []
+        cleaned = candidate
+        if raw_matches:
+            cleaned = compiled.sub("", candidate)
+            removed.extend(raw_matches)
+
+        # Run the deobfuscated fallback on the remaining text as well so lines
+        # mixing plain and obfuscated hits for the same rule are fully cleaned.
+        norm_text, norm_spans = normalize_for_noise_scan_with_map(cleaned)
+        if not norm_text or norm_text == cleaned:
+            return (cleaned, removed) if removed else (raw_line, [])
+        raw_spans: list[tuple[int, int]] = []
+        for match in compiled.finditer(norm_text):
+            if match.start() == match.end():
+                continue
+            raw_spans.append((norm_spans[match.start()][0], norm_spans[match.end() - 1][1]))
+        if not raw_spans:
+            return (cleaned, removed) if removed else (raw_line, [])
+
+        merged: list[tuple[int, int]] = []
+        for start, end in sorted(raw_spans):
+            if merged and start <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+            else:
+                merged.append((start, end))
+
+        removed.extend(cleaned[start:end] for start, end in merged)
+        for start, end in reversed(merged):
+            cleaned = cleaned[:start] + cleaned[end:]
+        return cleaned, removed
 
     @staticmethod
     def _build_chapter_list(

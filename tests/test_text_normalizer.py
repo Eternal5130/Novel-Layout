@@ -5,6 +5,8 @@ import pytest
 from core.text_normalizer import (
     apply_replace_rules,
     compile_replace_rules,
+    normalize_for_noise_scan,
+    normalize_for_noise_scan_with_map,
     normalize_line,
 )
 from models.rule_set import ReplaceRule
@@ -70,3 +72,27 @@ def test_nfkc_preserves_punctuation_runs_and_scene_dividers(source) -> None:
 
 def test_nfkc_normalizes_mixed_width_url_punctuation_as_a_complete_run() -> None:
     assert normalize_line("ｈｔｔｐ：/／ｅｘａｍｐｌｅ．ｃｏｍ／ａ？ｘ＝１") == "http://example.com/a?x=1"
+
+
+def test_normalize_for_noise_scan_folds_obfuscation_and_maps_spans() -> None:
+    assert normalize_for_noise_scan("Qq裙⁷⁵⨀⑨⑤4三零") == "Qq裙75⨀954三零"
+    assert normalize_for_noise_scan("加Q q 君羊 ❶❷③4五六⑦") == "加Q q 君羊 1234五六7"
+    assert normalize_for_noise_scan("⓿⓺⓾") == "0610"
+    assert normalize_for_noise_scan("ｈｔｔｐ：／／example.com/path") == "http://example.com/path"
+
+    raw = "她继续往前走（笔\u200b趣\u200b阁最快更新）没有回头。"
+    norm, spans = normalize_for_noise_scan_with_map(raw)
+    assert norm == "她继续往前走（笔趣阁最快更新）没有回头。"
+    start = norm.index("（")
+    end = norm.index("）") + 1
+    assert raw[spans[start][0]:spans[end - 1][1]] == "（笔\u200b趣\u200b阁最快更新）"
+
+    html_raw = "一&#160;秒&#160;记&#160;住"
+    html_norm, html_spans = normalize_for_noise_scan_with_map(html_raw)
+    assert html_norm == "一秒记住"
+    assert html_raw[html_spans[0][0]:html_spans[-1][1]] == html_raw
+
+    unknown_raw = "a&notanentity;b"
+    unknown_norm, unknown_spans = normalize_for_noise_scan_with_map(unknown_raw)
+    assert unknown_norm == unknown_raw
+    assert unknown_spans == [(i, i + 1) for i in range(len(unknown_raw))]

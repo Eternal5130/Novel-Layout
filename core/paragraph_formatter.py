@@ -7,51 +7,20 @@ import opencc
 
 from core.cancellation import OperationCancelled
 from core.chapter_normalizer import force_prefix_numbering, normalize_chapter
+from core.chinese_numerals import cn2int as _cn2int
 from models.format_options import NOVEL_INDENT, FormatOptions
 from models.paragraph import Paragraph, ParagraphKind
 
-_CN_DIGIT_MAP = {
-    '零': 0, '〇': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4,
-    '五': 5, '六': 6, '七': 7, '八': 8, '九': 9,
-    '十': 10, '百': 100, '千': 1000, '万': 10000,
-    '壹': 1, '贰': 2, '叁': 3, '肆': 4, '伍': 5,
-    '陆': 6, '柒': 7, '捌': 8, '玖': 9, '拾': 10, '佰': 100, '仟': 1000,
-}
+_OPEN_TO_CLOSE = {"【": "】", "（": "）", "(": ")", "[": "]"}
 
 _CHAPTER_PATTERN = re.compile(
-    r'^(正文){0,1}'
+    r'^(正文[ \t　:：·]*|[【（(\[][ \t　]*)?'
     r'第'
-    r'([零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟\d]{1,7})'
-    r'([章节卷集部篇回])'
+    r'([零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟\d０-９]{1,7})'
+    r'([章节卷集部篇回话幕折])'
+    r'([ \t　]*[】）)\]])?'
     r'(.*)$'
 )
-
-def _cn2int(s: str) -> int | None:
-    """Convert a Chinese numeral string to int. Returns None if not parseable."""
-    if re.fullmatch(r'\d+', s):
-        return int(s)
-    if not all(c in _CN_DIGIT_MAP for c in s):
-        return None
-
-    # Standard left-to-right Chinese numeral parsing.
-    # Works by accumulating a "section" value multiplied by the current unit.
-    # E.g. 一百二十三 -> section=1 *100 + section=2 *10 + section=3 *1 = 123
-    # 十二 -> (implicit 1) *10 + 2 = 12
-    # 一十二 -> 1 *10 + 2 = 12
-    result = 0
-    section = 0  # digits accumulated before the next unit
-    for ch in s:
-        v = _CN_DIGIT_MAP[ch]
-        if v < 10:
-            section = section * 10 + v  # accumulate digit
-        else:
-            # v is a unit (10, 100, 1000, 10000)
-            if section == 0:
-                section = 1  # handle leading unit like 十二 (=12)
-            result += section * v
-            section = 0
-    result += section  # remaining ones digit
-    return result if result > 0 else None
 
 
 class ParagraphFormatter:
@@ -114,8 +83,8 @@ class ParagraphFormatter:
     @staticmethod
     def _renumber_title(title: str, seq: int) -> str:
         """Replace the chapter number in a '第N章 ...' title with seq."""
-        return re.sub(r'(?<=\u7b2c)\d+(?=[\u7ae0\u8282\u5377\u96c6\u90e8\u7bc7\u56de])', str(seq), title, count=1)
-        # replaces the digit(s) between 第 and 章/节/卷/集/部/篇/回
+        return re.sub(r'(?<=\u7b2c)\d+(?=[\u7ae0\u8282\u5377\u96c6\u90e8\u7bc7\u56de\u8bdd\u5e55\u6298])', str(seq), title, count=1)
+        # replaces the digit(s) between 第 and 章/节/卷/集/部/篇/回/话/幕/折
 
     @staticmethod
     def _normalize_chapter_title(title: str, seq: int, renumber: bool) -> str:
@@ -125,7 +94,16 @@ class ParagraphFormatter:
         prefix = m.group(1) or ""
         num_str = m.group(2)
         unit = m.group(3)
-        rest = m.group(4).strip()
+        closing = m.group(4) or ""
+        rest = m.group(5).strip()
+
+        expected_close = _OPEN_TO_CLOSE.get(prefix[:1]) if prefix else None
+        if expected_close is not None:
+            if closing.strip() != expected_close:
+                return title
+        elif closing:
+            rest = f"{closing}{m.group(5)}".strip()
+            closing = ""
 
         if renumber:
             num = seq
@@ -134,9 +112,12 @@ class ParagraphFormatter:
             if num is None:
                 return title
 
-        rebuilt = f"{prefix}第{num}{unit}"
+        rebuilt = f"{prefix}第{num}{unit}{closing}"
         if rest:
-            rebuilt += f" {rest}"
+            if rest[0] in "！!？?":
+                rebuilt += rest
+            else:
+                rebuilt += f" {rest}"
         return rebuilt
 
     @staticmethod

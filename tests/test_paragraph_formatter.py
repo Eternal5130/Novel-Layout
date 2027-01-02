@@ -93,3 +93,81 @@ def test_cancellation_is_checked_before_chinese_conversion() -> None:
         ParagraphFormatter().format(
             [Paragraph(Kind.BODY, "正文", [1])], FormatOptions(convert_chinese="s2t"), lambda: next(checks),
         )
+
+
+def test_expanded_units_and_bracketed_titles_normalize_and_diagnose() -> None:
+    from core.chapter_normalizer import force_prefix_numbering, normalize_chapter
+    from core.chapter_structure_diagnostic_service import ChapterStructureDiagnosticService
+    from core.chapter_title import is_first_chapter_title
+    from models.review_item import DetectionItem, DetectionKind
+
+    assert is_first_chapter_title("第1话 启程")
+    assert is_first_chapter_title("第1幕 开场")
+    assert is_first_chapter_title("第1折 序幕")
+    assert is_first_chapter_title("【第1章】 初遇")
+    assert is_first_chapter_title("正文：第一章 起点")
+
+    assert normalize_chapter("【第1章】 初遇") == "第1章 初遇"
+    assert normalize_chapter("第一话 启程") == "第1章 启程"
+    assert normalize_chapter("「三」破局") == "第3章 破局"
+    assert normalize_chapter("第12章！危机") == "第12章 危机"
+    assert normalize_chapter("Vol.1 Chapter 3") == "第3章"
+    assert normalize_chapter("第2卷 第1章 启程") == "第1章 启程"
+    assert normalize_chapter("第一章 一夜暴富") == "第1章 一夜暴富"
+    assert normalize_chapter("第11章 百万富翁") == "第11章 百万富翁"
+    assert normalize_chapter("番外 第一话") == "番外 第1话"
+    assert normalize_chapter("番外一 雪夜") == "番外1 雪夜"
+    assert normalize_chapter("大结局（上）") == "大结局（上）"
+    assert normalize_chapter("第一章 一千个大结局") == "第1章 一千个大结局"
+    assert normalize_chapter("第十二章 三百年间的间章") == "第12章 三百年间的间章"
+    assert normalize_chapter("第一章 两人间的序言") == "第1章 两人间的序言"
+    assert normalize_chapter("【第1章） 错配") == "【第1章） 错配"
+    assert normalize_chapter("（第2章】 错配") == "（第2章】 错配"
+    assert normalize_chapter("第１章 标题") == "第1章 标题"
+    assert force_prefix_numbering("第1话 启程", 2) == "第1话 启程"
+    assert force_prefix_numbering("第一话 启程", 5) == "第一话 启程"
+    assert force_prefix_numbering("正文：第一章 起点", 5) == "正文：第一章 起点"
+    assert force_prefix_numbering("【第1章】 初遇", 2) == "【第1章】 初遇"
+    assert not is_first_chapter_title("【第1章） 初遇")
+    assert not is_first_chapter_title("（第1章】 初遇")
+
+    ex = ChapterStructureDiagnosticService._extract_number
+    assert ex("一. 风起") == 1
+    assert ex("一：归途") == 1
+    assert ex("【01】初遇") == 1
+    assert ex("[02] 觉醒") == 2
+    assert ex("「三」破局") == 3
+    assert ex("Part II Turning Point") == 2
+    assert ex("Chapter IV: End") == 4
+    assert ex("12. 第3章回忆") == 12
+    assert ex("第零章 序幕") == 0
+    assert ex("第0章 序幕") == 0
+    assert ex("卷之三 破局") is None
+    assert ex("第二卷 暗流") is None
+
+    paragraphs = [
+        Paragraph(Kind.TITLE, "第一话 启程", [1]),
+        Paragraph(Kind.TITLE, "【第二章】 暗流", [2]),
+        Paragraph(Kind.TITLE, "正文：第三幕 破局", [3]),
+        Paragraph(Kind.TITLE, "第十二章！危机", [4]),
+        Paragraph(Kind.TITLE, "【第1章） 错配", [5]),
+    ]
+    lines, _ = ParagraphFormatter().format(
+        paragraphs, FormatOptions(normalize_chapter_title=True)
+    )
+    assert lines == ["第1话 启程", "", "【第2章】 暗流", "", "正文：第3幕 破局", "", "第12章！危机", "", "【第1章） 错配"]
+
+    renumbered, _ = ParagraphFormatter().format(
+        paragraphs[:3], FormatOptions(normalize_chapter_title=True, renumber_chapters=True)
+    )
+    assert renumbered == ["第1话 启程", "", "【第2章】 暗流", "", "正文：第3幕 破局"]
+
+    diag = ChapterStructureDiagnosticService()
+    doc = DocumentState.from_text("第1话 A\n正文\n第3话 C\n正文\n第4话 D", None, "UTF-8")
+    detections = [
+        DetectionItem(DetectionKind.CHAPTER, 1, "第1话 A", "ch"),
+        DetectionItem(DetectionKind.CHAPTER, 3, "第3话 C", "ch"),
+        DetectionItem(DetectionKind.CHAPTER, 5, "第4话 D", "ch"),
+    ]
+    issues = diag.diagnose(document=doc, detections=detections, sections=[])
+    assert any(issue.title == "疑似缺章" for issue in issues)

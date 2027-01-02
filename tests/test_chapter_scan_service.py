@@ -74,3 +74,34 @@ def test_reports_progress_and_honors_cancellation() -> None:
 
     with pytest.raises(OperationCancelled):
         service.detect(document, should_cancel=lambda: True)
+
+
+def test_detect_line_strips_invisible_chars_on_fallback() -> None:
+    service = ChapterScanService(
+        [ScanRule(kind="regex", pattern=r"^第\d+章.+$", description="章节")]
+    )
+
+    hit = service.detect_line(1, "\u200b第10章章节名（1）\u200b")
+
+    assert hit is not None
+    assert hit.line_number == 1
+    assert hit.matched_text == "第10章章节名（1）"
+
+
+def test_detect_line_strips_invisible_chars_before_length_limit() -> None:
+    service = ChapterScanService(
+        [ScanRule(kind="regex", pattern=r"^第\d+章.+$", description="章节")]
+    )
+    raw = "\u200b" * 20 + "第10章 " + "题" * 80
+
+    assert len(raw.strip()) > 100
+    hit = service.detect_line(1, raw)
+    assert hit is not None
+    assert hit.matched_text == "第10章 " + "题" * 80
+
+
+def test_rule_manager_chapter_max_len_matches_scan_service() -> None:
+    from core.chapter_scan_service import MAX_CHAPTER_TITLE_LENGTH
+    from ui.rule_manager_dialog import _CHAPTER_MAX_LEN
+
+    assert _CHAPTER_MAX_LEN == MAX_CHAPTER_TITLE_LENGTH == 100

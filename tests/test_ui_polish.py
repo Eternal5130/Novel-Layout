@@ -526,3 +526,218 @@ def test_rule_store_from_dict_validates_and_filters_invalid_regex() -> None:
 
 
 
+
+def test_auto_confirm_safety_valve_in_app_window(qtbot, app_window, tmp_path) -> None:
+    from models.review_item import DetectionStatus
+
+    source = tmp_path / "safety_valve.txt"
+    long_body = (
+        "他推开门走进风雪里，看着远方渐渐亮起的灯火，心里忽然想起很多年前那个夏天的夜晚，"
+        "所有熟悉的声音仿佛又回到了耳边，连屋檐滴水的节奏都和当年一模一样，直到街角的钟声敲响才让他回过神来。笔趣阁"
+    )
+    source.write_text(
+        f"第一章 起点\nQq裙⁷⁵⨀⑨⑤4三零\n第5章 笔趣阁风波\n{long_body}\n",
+        encoding="utf-8",
+    )
+    app_window.auto_confirm_noise_checkbox.setChecked(True)
+    app_window._open_path(source)
+    qtbot.waitUntil(lambda: not app_window._busy, timeout=5000)
+
+    by_line = {
+        (item.kind, item.line_number): item
+        for item in app_window.detections
+    }
+    assert by_line[(DetectionKind.NOISE, 2)].status is DetectionStatus.CONFIRMED
+    assert by_line[(DetectionKind.NOISE, 3)].status is DetectionStatus.PENDING
+    assert "⚠" in by_line[(DetectionKind.NOISE, 3)].reason
+    assert by_line[(DetectionKind.NOISE, 4)].status is DetectionStatus.PENDING
+    assert "⚠" in by_line[(DetectionKind.NOISE, 4)].reason
+    assert "拦截 2 条高风险未自动确认" in app_window.statusBar().currentMessage()
+
+
+def test_source_preview_context_menu_add_and_remove_chapter_survives_rescan(qtbot, monkeypatch, app_window, tmp_path) -> None:
+    from models.review_item import DetectionStatus
+
+    source = tmp_path / "manual_chapter.txt"
+    source.write_text(
+        "第一章 起点\n普通正文。\n隐藏小节标题\n后续内容。\n",
+        encoding="utf-8",
+    )
+    app_window._open_path(source)
+    qtbot.waitUntil(lambda: not app_window._busy, timeout=5000)
+    assert [sec.title for sec in app_window.chapter_sections] == ["第一章 起点"]
+
+    app_window._focus_line_for_edit(3, switch_to_source_preview=True)
+    app_window.show()
+    app_window.source_preview_view.doItemsLayout()
+
+    # Find row index for line 3 in source preview model
+    target_row = next(
+        row for row in range(app_window.source_preview_model.rowCount())
+        if app_window.source_preview_model.row_at(row).line_number == 3
+    )
+    model_idx = app_window.source_preview_model.index(target_row, 0)
+    pos = app_window.source_preview_view.visualRect(model_idx).center()
+
+    MockMenu.chosen_pattern = "添加到章节目录"
+    MockMenu.last_actions = []
+    monkeypatch.setattr("ui.app_window.QMenu", MockMenu)
+    app_window._show_source_preview_context_menu(pos)
+
+    assert "添加到章节目录" in MockMenu.last_actions
+    assert [sec.title for sec in app_window.chapter_sections] == ["第一章 起点", "隐藏小节标题"]
+    manual_det = next(d for d in app_window.detections if d.kind == DetectionKind.CHAPTER and d.line_number == 3)
+    assert manual_det.rule_kind == "manual"
+    assert manual_det.status is DetectionStatus.CONFIRMED
+
+    # Re-scan must keep the manually added chapter
+    app_window.refresh_detection_results()
+    qtbot.waitUntil(lambda: not app_window._busy, timeout=5000)
+    assert [sec.title for sec in app_window.chapter_sections] == ["第一章 起点", "隐藏小节标题"]
+
+    # Right-click again and remove from chapter directory
+    target_row = next(
+        row for row in range(app_window.source_preview_model.rowCount())
+        if app_window.source_preview_model.row_at(row).line_number == 3
+    )
+    model_idx = app_window.source_preview_model.index(target_row, 0)
+    pos = app_window.source_preview_view.visualRect(model_idx).center()
+    MockMenu.chosen_pattern = "从章节目录移除"
+    MockMenu.last_actions = []
+    app_window._show_source_preview_context_menu(pos)
+
+    assert "从章节目录移除" in MockMenu.last_actions
+    assert [sec.title for sec in app_window.chapter_sections] == ["第一章 起点"]
+    assert not any(d.kind == DetectionKind.CHAPTER and d.line_number == 3 for d in app_window.detections)
+
+
+def test_detection_anomaly_checkbox_filters_discontinuous_list_headings(qtbot, app_window, tmp_path) -> None:
+    source = tmp_path / "anomaly_filter.txt"
+    source.write_text(
+        "第一章 启程\n正文。\n"
+        "第二章 赶路\n正文。\n"
+        "第三章 遇袭\n正文。\n"
+        "第四章 脱险\n正文。\n"
+        "第五章 落脚\n"
+        "1：甲路线\n"
+        "2：乙路线\n"
+        "3：丙路线\n"
+        "第六章 破晓\n正文。\n",
+        encoding="utf-8",
+    )
+    app_window._open_path(source)
+    qtbot.waitUntil(lambda: not app_window._busy, timeout=5000)
+
+    assert "异常 3" in app_window.detection_filter_summary_label.text()
+    app_window.detection_anomaly_checkbox.setChecked(True)
+    visible_texts = [
+        app_window.detection_table_model.detection_at(
+            app_window.detection_filter_proxy_model.mapToSource(
+                app_window.detection_filter_proxy_model.index(row, 0)
+            ).row()
+        ).text
+        for row in range(app_window.detection_filter_proxy_model.rowCount())
+    ]
+    assert visible_texts == ["1：甲路线", "2：乙路线", "3：丙路线"]
+    assert not app_window.detection_dup_checkbox.isChecked()
+
+
+def test_ignoring_anomalous_chapter_recomputes_and_clears_counter(qtbot, app_window, tmp_path) -> None:
+    source = tmp_path / "anomaly_ignore.txt"
+    source.write_text(
+        "第一章 A\n正文。\n"
+        "第二章 B\n正文。\n"
+        "第三章 C\n正文。\n"
+        "第四章 D\n正文。\n"
+        "第五章 E\n正文。\n"
+        "1：误判项\n正文。\n"
+        "第六章 F\n正文。\n",
+        encoding="utf-8",
+    )
+    app_window._open_path(source)
+    qtbot.waitUntil(lambda: not app_window._busy, timeout=5000)
+
+    assert "异常 1" in app_window.detection_filter_summary_label.text()
+    app_window.detection_anomaly_checkbox.setChecked(True)
+    assert app_window.detection_filter_proxy_model.rowCount() == 1
+
+    app_window.detection_table.selectRow(0)
+    app_window.ignore_selected_detection()
+
+    assert app_window.detection_filter_proxy_model.rowCount() == 0
+    assert "异常" not in app_window.detection_filter_summary_label.text()
+    # Normal chapters stay clean
+    assert all(not d.anomaly_reason for d in app_window.detections if d.kind == DetectionKind.CHAPTER)
+
+
+def test_adding_line_to_chapters_ignores_confirmed_remove_line_noise(qtbot, app_window, tmp_path) -> None:
+    from core.layout_processor import LayoutProcessor
+    from models.processed_document import LayoutOptions
+    from models.review_item import DetectionItem, DetectionStatus
+    from models.rule_set import NoiseAction, NoiseConfidence
+
+    source = tmp_path / "manual_chapter_noise.txt"
+    source.write_text(
+        "第一章 起点\n正文。\n特别番外 笔趣阁风波\n后续内容。\n",
+        encoding="utf-8",
+    )
+    app_window._open_path(source)
+    qtbot.waitUntil(lambda: not app_window._busy, timeout=5000)
+
+    # Simulate an additional confirmed REMOVE_LINE noise detection on line 3
+    # alongside the scanned PENDING hit from "笔趣阁".
+    noise_item = DetectionItem(
+        kind=DetectionKind.NOISE,
+        line_number=3,
+        text="特别番外 笔趣阁风波",
+        reason="笔趣阁",
+        status=DetectionStatus.CONFIRMED,
+        matched_text="笔趣阁",
+        confidence=NoiseConfidence.HIGH,
+        action=NoiseAction.REMOVE_LINE,
+    )
+    app_window.detections.append(noise_item)
+
+    app_window._add_lines_to_chapters([3])
+
+    line3_noise = [
+        d for d in app_window.detections
+        if d.kind == DetectionKind.NOISE and d.line_number == 3 and d.action == NoiseAction.REMOVE_LINE
+    ]
+    assert len(line3_noise) == 2
+    assert all(d.status is DetectionStatus.IGNORED for d in line3_noise)
+    assert "已自动忽略 2 条同行整行删除冗余" in app_window.statusBar().currentMessage()
+    processed = LayoutProcessor().apply(
+        app_window.document_state,
+        app_window.detections,
+        LayoutOptions(),
+    )
+    assert [sec.title for sec in processed.chapters] == ["第一章 起点", "特别番外 笔趣阁风波"]
+
+
+def test_adding_line_to_chapters_ignores_pending_remove_line_noise_and_blocks_batch_confirm(
+    qtbot, app_window, tmp_path
+) -> None:
+    from models.review_item import DetectionStatus
+    from models.rule_set import NoiseAction
+
+    source = tmp_path / "manual_chapter_pending_noise.txt"
+    source.write_text(
+        "第一章 起点\n正文。\n特别番外 笔趣阁风波\n后续内容。\n",
+        encoding="utf-8",
+    )
+    app_window._open_path(source)
+    qtbot.waitUntil(lambda: not app_window._busy, timeout=5000)
+
+    scanned_noise = next(
+        d for d in app_window.detections
+        if d.kind == DetectionKind.NOISE and d.line_number == 3 and d.action == NoiseAction.REMOVE_LINE
+    )
+    assert scanned_noise.status is DetectionStatus.PENDING
+
+    app_window._add_lines_to_chapters([3])
+    assert scanned_noise.status is DetectionStatus.IGNORED
+    assert "已自动忽略 1 条同行整行删除冗余" in app_window.statusBar().currentMessage()
+
+    app_window._batch_change_status(DetectionKind.NOISE, DetectionStatus.CONFIRMED)
+    assert scanned_noise.status is DetectionStatus.IGNORED

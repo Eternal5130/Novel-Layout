@@ -3,14 +3,22 @@ from __future__ import annotations
 import re
 
 
+_FIRST_NUM_UNIT = r"第[\s　]*(?:1|一|壹)[\s　]*[章节回话幕折]"
+
 _FIRST_CHAPTER_PATTERNS = (
     re.compile(
-        r"^[\s　]*(?:正文[\s　]*)?第[\s　]*(?:1|一|壹)[\s　]*[章节回]",
+        rf"^[\s　]*(?:"
+        rf"(?:正文[\s　:：·]*)?{_FIRST_NUM_UNIT}|"
+        rf"【[\s　]*{_FIRST_NUM_UNIT}[\s　]*】|"
+        rf"（[\s　]*{_FIRST_NUM_UNIT}[\s　]*）|"
+        rf"\([\s　]*{_FIRST_NUM_UNIT}[\s　]*\)|"
+        rf"\[[\s　]*{_FIRST_NUM_UNIT}[\s　]*\]"
+        rf")",
         re.IGNORECASE,
     ),
-    re.compile(r"^[\s　]*1[\s　]*[.．、:：,_—-]"),
+    re.compile(r"^[\s　]*1[\s　]*[.．、·:：,_—-]"),
     re.compile(
-        r"^[\s　]*(?:chapter|episode|part|section|no[.、]?)[\s　]*1\b",
+        r"^[\s　]*(?:vol(?:ume)?[.、]?\s*\d+\s+)?(?:chapter|ch[.、]?|episode|ep[.、]?|part|section|act|no[.、]?)\s*1\b",
         re.IGNORECASE,
     ),
 )

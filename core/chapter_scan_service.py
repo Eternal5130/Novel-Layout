@@ -6,6 +6,7 @@ import re
 
 from core.cancellation import OperationCancelled
 from core.safe_regex import RegexSafetyError, compile_keyword, compile_pattern
+from core.text_normalizer import _SCAN_INVISIBLE_CHARS, _SCAN_SPACE_CHARS
 from models.review_item import DetectionItem, DetectionKind
 from models.document_state import DocumentState
 from models.rule_set import ScanRule
@@ -22,6 +23,10 @@ class _CompiledScanRule:
 # 规则正则本身已以 ^ 锚定，长度只是廉价预筛；取 100 以容纳带长副标题的
 # 网文标题（如「第123章 这是一个很长的副标题……」），同时仍能挡住整段正文。
 MAX_CHAPTER_TITLE_LENGTH = 100
+_STRIP_SCAN_TABLE = {
+    **{ord(ch): None for ch in _SCAN_INVISIBLE_CHARS},
+    **{ord(ch): " " for ch in _SCAN_SPACE_CHARS},
+}
 
 
 class ChapterScanService:
@@ -86,10 +91,23 @@ class ChapterScanService:
     def detect_line(self, line_number: int, text: str) -> DetectionItem | None:
         """Scan a single line; mirrors detect() so incremental edits match a full scan."""
         stripped = text.strip()
-        if not stripped or len(stripped) > MAX_CHAPTER_TITLE_LENGTH:
+        if not stripped:
             return None
+        clean: str | None = None
+        if len(stripped) > MAX_CHAPTER_TITLE_LENGTH:
+            clean = self._strip_scan_invisibles(stripped)
+            if not clean or len(clean) > MAX_CHAPTER_TITLE_LENGTH:
+                return None
+            target_first = clean
+        else:
+            target_first = stripped
         for compiled in self._patterns:
-            match = compiled.pattern.match(stripped)
+            match = compiled.pattern.match(target_first)
+            if not match and target_first is stripped:
+                if clean is None:
+                    clean = self._strip_scan_invisibles(stripped)
+                if clean and clean != stripped:
+                    match = compiled.pattern.match(clean)
             if not match:
                 continue
             return DetectionItem(
@@ -104,6 +122,10 @@ class ChapterScanService:
                 matched_text=match.group(0),
             )
         return None
+
+    @staticmethod
+    def _strip_scan_invisibles(text: str) -> str:
+        return text.translate(_STRIP_SCAN_TABLE).strip()
 
     @staticmethod
     def _match_reason(compiled: _CompiledScanRule) -> str:

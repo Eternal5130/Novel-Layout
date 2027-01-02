@@ -8,6 +8,7 @@ from models.review_item import DetectionItem, DetectionKind
 from ui import tokens
 
 _WARN_BG = QColor(tokens.WARN_BG)
+_ANOMALY_BG = QColor(tokens.LINE_PENDING_BG)
 
 
 class DetectionTableModel(QAbstractTableModel):
@@ -39,6 +40,7 @@ class DetectionTableModel(QAbstractTableModel):
         detection = self._detections[index.row()]
         column = index.column()
         has_warn = "⚠" in detection.reason
+        has_anomaly = bool(detection.anomaly_reason)
 
         if role == Qt.DisplayRole:
             if column == 0:
@@ -48,10 +50,20 @@ class DetectionTableModel(QAbstractTableModel):
             if column == 2:
                 return detection.confidence.label if detection.kind == DetectionKind.NOISE else ""
             if column == 3:
-                return ("⚠ " + detection.text) if has_warn else detection.text
+                prefix = ""
+                if has_warn and has_anomaly:
+                    prefix = "⚠ [异常] "
+                elif has_warn:
+                    prefix = "⚠ "
+                elif has_anomaly:
+                    prefix = "[异常] "
+                return f"{prefix}{detection.text}"
 
-        if role == Qt.BackgroundRole and has_warn:
-            return _WARN_BG
+        if role == Qt.BackgroundRole:
+            if has_warn:
+                return _WARN_BG
+            if has_anomaly:
+                return _ANOMALY_BG
 
         if role == Qt.TextAlignmentRole:
             if column in (0, 1, 2):
@@ -59,7 +71,10 @@ class DetectionTableModel(QAbstractTableModel):
             return int(Qt.AlignLeft | Qt.AlignVCenter)
 
         if role == Qt.ToolTipRole:
-            parts = [detection.reason if detection.reason else detection.text]
+            parts: list[str] = []
+            if has_anomaly:
+                parts.append(f"异常提示：{detection.anomaly_reason}")
+            parts.append(detection.reason if detection.reason else detection.text)
             if detection.rule_pattern:
                 parts.append(f"规则：{detection.rule_pattern}")
             if detection.rule_description:
@@ -102,38 +117,55 @@ class DetectionFilterProxyModel(QSortFilterProxyModel):
         self._status_filter: str | None = None
         self._confidence_filter: str | None = None
         self._dup_only: bool = False
+        self._anomaly_only: bool = False
         self.setFilterCaseSensitivity(Qt.CaseInsensitive)
+
+    def _invalidate_filter(self) -> None:
+        if hasattr(self, "beginFilterChange") and hasattr(self, "endFilterChange"):
+            self.beginFilterChange()
+            self.endFilterChange(QSortFilterProxyModel.Direction.Rows)
+        else:
+            self.invalidateFilter()
 
     def set_query(self, query: str) -> None:
         normalized = query.strip().lower()
         if normalized == self._query:
             return
         self._query = normalized
-        self.invalidateFilter()
+        self._invalidate_filter()
 
     def set_kind_filter(self, kind: str | None) -> None:
         if kind == self._kind_filter:
             return
         self._kind_filter = kind
-        self.invalidateFilter()
+        self._invalidate_filter()
 
     def set_status_filter(self, status: str | None) -> None:
         if status == self._status_filter:
             return
         self._status_filter = status
-        self.invalidateFilter()
+        self._invalidate_filter()
 
     def set_confidence_filter(self, confidence: str | None) -> None:
         if confidence == self._confidence_filter:
             return
         self._confidence_filter = confidence
-        self.invalidateFilter()
+        self._invalidate_filter()
 
     def set_dup_only(self, enabled: bool) -> None:
         if enabled == self._dup_only:
             return
         self._dup_only = enabled
-        self.invalidateFilter()
+        self._invalidate_filter()
+
+    def set_anomaly_only(self, enabled: bool) -> None:
+        if enabled == self._anomaly_only:
+            return
+        self._anomaly_only = enabled
+        self._invalidate_filter()
+
+    def refresh_filter(self) -> None:
+        self._invalidate_filter()
 
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:
         model = self.sourceModel()
@@ -154,7 +186,10 @@ class DetectionFilterProxyModel(QSortFilterProxyModel):
             if detection.kind != DetectionKind.NOISE or detection.confidence.value != self._confidence_filter:
                 return False
 
-        if self._dup_only and "⚠" not in detection.reason:
+        if self._dup_only and (detection.kind != DetectionKind.CHAPTER or "⚠" not in detection.reason):
+            return False
+
+        if self._anomaly_only and (detection.kind != DetectionKind.CHAPTER or not detection.anomaly_reason):
             return False
 
         if self._query:

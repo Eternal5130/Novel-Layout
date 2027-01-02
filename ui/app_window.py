@@ -56,10 +56,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core.chapter_anomaly_service import annotate_anomalous_chapters
 from core.chapter_dedup_service import annotate_duplicates
 from core.chapter_scan_service import ChapterScanService
 from core.editor_service import ChapterSection, EditorService
-from core.noise_scan_service import NoiseScanService
+from core.noise_scan_service import (
+    NoiseScanService,
+    apply_auto_confirm_noise,
+    auto_confirm_block_reason,
+)
 from core.rule_store import RuleStore
 from core.settings_store import SettingsStore
 from core.shortcut_store import ShortcutStore
@@ -972,7 +977,9 @@ class AppWindow(QMainWindow):
 
         self.auto_confirm_noise_checkbox = QCheckBox("自动确认高可信冗余")
         self.auto_confirm_noise_checkbox.setChecked(False)
-        self.auto_confirm_noise_checkbox.setToolTip("扫描后仅将高可信度冗余标记为已确认")
+        self.auto_confirm_noise_checkbox.setToolTip(
+            "扫描后自动确认高可信度冗余；整行删除若命中长正文或章节标题会自动拦截并标黄，留待人工复核"
+        )
         options_layout.addWidget(self.auto_confirm_noise_checkbox, 2, 0, 1, 2)
 
         convert_label = QLabel("简繁转换：")
@@ -1037,14 +1044,25 @@ class AppWindow(QMainWindow):
         self.detection_confidence_combo.currentIndexChanged.connect(self._apply_detection_filter)
         filter_row.addWidget(self.detection_confidence_combo, 1)
 
-        self.detection_dup_checkbox = QCheckBox(
-            "仅重复标题", self
-        )
+        detections_layout.addLayout(filter_row)
+
+        quick_filter_row = QHBoxLayout()
+        quick_filter_row.setSpacing(12)
+
+        self.detection_dup_checkbox = QCheckBox("仅重复标题", self)
         self.detection_dup_checkbox.setToolTip("只显示标题重复的章节识别结果，便于排查重复章节")
         self.detection_dup_checkbox.toggled.connect(self._apply_detection_filter)
-        filter_row.addWidget(self.detection_dup_checkbox)
+        quick_filter_row.addWidget(self.detection_dup_checkbox)
 
-        detections_layout.addLayout(filter_row)
+        self.detection_anomaly_checkbox = QCheckBox("仅异常章节", self)
+        self.detection_anomaly_checkbox.setToolTip(
+            "只显示格式非主流（如全书第X章里夹杂的 1：/2：/纯数字）或编号倒退、不连续、跳号、突变的章节"
+        )
+        self.detection_anomaly_checkbox.toggled.connect(self._apply_detection_filter)
+        quick_filter_row.addWidget(self.detection_anomaly_checkbox)
+        quick_filter_row.addStretch(1)
+
+        detections_layout.addLayout(quick_filter_row)
 
         self.detection_filter_summary_label = QLabel("显示 0 / 0 条")
         detections_layout.addWidget(self.detection_filter_summary_label)
@@ -1433,17 +1451,36 @@ class AppWindow(QMainWindow):
         self._change_selected_detection_status(DetectionStatus.PENDING)
 
     def _batch_change_status(self, kind: DetectionKind, new_status: DetectionStatus) -> None:
+        protected_chapter_lines = (
+            {
+                d.line_number
+                for d in self.detections
+                if d.kind == DetectionKind.CHAPTER and d.status != DetectionStatus.IGNORED
+            }
+            if kind == DetectionKind.NOISE and new_status == DetectionStatus.CONFIRMED
+            else set()
+        )
         changed = False
         for item in self.detections:
-            if item.kind == kind and item.status != new_status:
-                previous_status = item.status
-                item.status = new_status
-                self._update_detection_counters(item, previous_status, new_status)
-                changed = True
+            if item.kind != kind or item.status == new_status:
+                continue
+            if (
+                protected_chapter_lines
+                and item.action == NoiseAction.REMOVE_LINE
+                and item.line_number in protected_chapter_lines
+            ):
+                continue
+            previous_status = item.status
+            item.status = new_status
+            self._update_detection_counters(item, previous_status, new_status)
+            changed = True
         if not changed:
             return
+        if kind == DetectionKind.CHAPTER:
+            annotate_anomalous_chapters(self.detections)
         self.processed_document = None
         self.detection_table_model.set_detections(self.detections)
+        self._update_detection_filter_summary()
         self._render_source_preview(preserve_view=True)
         self._clear_result_outline("识别状态已批量更新，如需查看整理结果请重新执行整理。")
         self._mark_diagnostics_stale()
@@ -1451,16 +1488,22 @@ class AppWindow(QMainWindow):
 
     def _batch_reset_all(self) -> None:
         changed = False
+        chapter_changed = False
         for item in self.detections:
             if item.status != DetectionStatus.PENDING:
                 previous_status = item.status
                 item.status = DetectionStatus.PENDING
                 self._update_detection_counters(item, previous_status, DetectionStatus.PENDING)
+                if item.kind == DetectionKind.CHAPTER:
+                    chapter_changed = True
                 changed = True
         if not changed:
             return
+        if chapter_changed:
+            annotate_anomalous_chapters(self.detections)
         self.processed_document = None
         self.detection_table_model.set_detections(self.detections)
+        self._update_detection_filter_summary()
         self._render_source_preview(preserve_view=True)
         self._clear_result_outline("已全部重置，如需查看整理结果请重新执行整理。")
         self._mark_diagnostics_stale()
@@ -1477,29 +1520,43 @@ class AppWindow(QMainWindow):
             return
 
         changed_rows: list[int] = []
+        chapter_changed = False
         for row, detection in selected:
             if detection.status == new_status:
                 continue
             previous_status = detection.status
             detection.status = new_status
             self._update_detection_counters(detection, previous_status, new_status)
+            if detection.kind == DetectionKind.CHAPTER:
+                chapter_changed = True
             changed_rows.append(row)
 
         if not changed_rows:
             return
 
+        rows_to_refresh = set(changed_rows)
+        anomaly_changed = False
+        if chapter_changed:
+            old_anomalies = [item.anomaly_reason for item in self.detections]
+            annotate_anomalous_chapters(self.detections)
+            for idx, (item, old_reason) in enumerate(zip(self.detections, old_anomalies)):
+                if item.anomaly_reason != old_reason:
+                    rows_to_refresh.add(idx)
+                    anomaly_changed = True
+
         self.processed_document = None
-        for row in changed_rows:
+        for row in rows_to_refresh:
             self.detection_table_model.refresh_row(row)
+        if anomaly_changed and self.detection_anomaly_checkbox.isChecked():
+            self.detection_filter_proxy_model.refresh_filter()
+        if chapter_changed:
+            self._update_detection_filter_summary()
         self._render_source_preview(preserve_view=True)
         self._clear_result_outline("识别状态已更新，如需查看整理后的章节和正文，请重新执行整理。")
         self._mark_diagnostics_stale()
         self._refresh_editor_panel()
         self._refresh_summary_labels()
-        if len(changed_rows) > 1:
-            self.statusBar().showMessage(self._build_detection_status_message())
-        elif len(changed_rows) == 1:
-            self.statusBar().showMessage(self._build_detection_status_message())
+        self.statusBar().showMessage(self._build_detection_status_message())
 
     def _start_task(self, task: QRunnable, finished_slot, error_slot) -> None:
         """Start a cancellable background task on the pool.
@@ -1683,27 +1740,91 @@ class AppWindow(QMainWindow):
             if queue:
                 item.status = queue.popleft()
 
+    @staticmethod
+    def _preserve_manual_chapters(
+        old_detections: list[DetectionItem],
+        new_detections: list[DetectionItem],
+        document: DocumentState,
+    ) -> None:
+        """Keep manually added chapter entries across full rescans."""
+        manual_items = [
+            item
+            for item in sorted(old_detections, key=lambda d: d.line_number)
+            if (
+                item.kind == DetectionKind.CHAPTER
+                and item.rule_kind == "manual"
+                and item.status != DetectionStatus.IGNORED
+            )
+        ]
+        if not manual_items:
+            return
+        existing_chapter_lines = {
+            item.line_number
+            for item in new_detections
+            if item.kind == DetectionKind.CHAPTER
+        }
+        lines_by_text: dict[str, list[int]] = defaultdict(list)
+        for line_number, line in enumerate(document.lines, start=1):
+            stripped = line.strip()
+            if stripped:
+                lines_by_text[stripped].append(line_number)
+
+        added = False
+        for manual in manual_items:
+            target_line: int | None = None
+            if (
+                1 <= manual.line_number <= len(document.lines)
+                and document.lines[manual.line_number - 1].strip() == manual.text
+            ):
+                target_line = manual.line_number
+            else:
+                candidates = [
+                    ln for ln in lines_by_text.get(manual.text, [])
+                    if ln not in existing_chapter_lines
+                ]
+                if candidates:
+                    target_line = min(candidates, key=lambda ln: abs(ln - manual.line_number))
+            if target_line is None or target_line in existing_chapter_lines:
+                continue
+            new_detections.append(
+                DetectionItem(
+                    kind=DetectionKind.CHAPTER,
+                    line_number=target_line,
+                    text=manual.text,
+                    reason="手动添加到章节目录",
+                    status=DetectionStatus.CONFIRMED,
+                    rule_index=None,
+                    rule_kind="manual",
+                    rule_pattern="",
+                    rule_description="手动添加",
+                    matched_text=manual.text,
+                )
+            )
+            existing_chapter_lines.add(target_line)
+            added = True
+
+        if added:
+            new_detections.sort(key=lambda item: (item.line_number, item.kind.value, item.text.lower()))
+
     def _handle_scan_finished(self, document: DocumentState, detections: list[DetectionItem]) -> None:
         previous_detections = self.detections
         self.document_state = document
         self.detections = detections
         self.processed_document = None
 
-        # carry over the user's confirm/ignore decisions from the previous scan
+        # preserve manually added chapter entries, then carry over confirm/ignore decisions
+        self._preserve_manual_chapters(previous_detections, self.detections, document)
         self._carry_over_statuses(previous_detections, self.detections)
 
-        # annotate duplicate chapter titles
+        # annotate duplicate and anomalous (outlier / discontinuous) chapter titles
         annotate_duplicates(self.detections)
+        annotate_anomalous_chapters(self.detections)
 
-        # auto-confirm noise if option is enabled (only touches items still pending)
+        # auto-confirm safe high-confidence noise items if option is enabled
+        auto_confirmed = 0
+        auto_confirm_blocked = 0
         if self.auto_confirm_noise_checkbox.isChecked():
-            for item in self.detections:
-                if (
-                    item.kind == DetectionKind.NOISE
-                    and item.status == DetectionStatus.PENDING
-                    and item.confidence == NoiseConfidence.HIGH
-                ):
-                    item.status = DetectionStatus.CONFIRMED
+            auto_confirmed, auto_confirm_blocked = apply_auto_confirm_noise(self.detections)
 
         max_line = max(1, len(document.lines))
         focus_line = max(1, min(self.pending_scan_focus_line, max_line))
@@ -1728,7 +1849,13 @@ class AppWindow(QMainWindow):
         self._mark_diagnostics_stale()
         self._refresh_summary_labels()
         self._ensure_detection_selection()
-        self._set_busy(False, self._build_scan_summary_message())
+        self._set_busy(
+            False,
+            self._build_scan_summary_message(
+                auto_confirmed=auto_confirmed,
+                auto_confirm_blocked=auto_confirm_blocked,
+            ),
+        )
         self._refresh_editor_panel()
         self._recompute_search_matches(jump_to_first=False)
         self._active_tasks.clear()
@@ -1948,6 +2075,31 @@ class AppWindow(QMainWindow):
         )
 
         menu = QMenu(self)
+        candidate_lines = [
+            ln for ln in selected_lines
+            if 1 <= ln <= len(self.document_state.lines) and self.document_state.lines[ln - 1].strip()
+        ]
+        active_chapter_lines = {
+            item.line_number
+            for item in self.detections
+            if item.kind == DetectionKind.CHAPTER and item.status != DetectionStatus.IGNORED
+        }
+        missing_chapter_lines = [ln for ln in candidate_lines if ln not in active_chapter_lines]
+        existing_chapter_lines = [ln for ln in candidate_lines if ln in active_chapter_lines]
+
+        add_chapter_label = (
+            f"添加到章节目录（{len(missing_chapter_lines)} 行）"
+            if len(missing_chapter_lines) > 1
+            else "添加到章节目录"
+        )
+        add_chapter_action = menu.addAction(add_chapter_label)
+        remove_chapter_label = (
+            f"从章节目录移除（{len(existing_chapter_lines)} 行）"
+            if len(existing_chapter_lines) > 1
+            else "从章节目录移除"
+        )
+        remove_chapter_action = menu.addAction(remove_chapter_label)
+        menu.addSeparator()
         edit_section_action = menu.addAction("整段编辑")
         delete_chapter_action = menu.addAction("删除当前章节")
         menu.addSeparator()
@@ -1957,6 +2109,8 @@ class AppWindow(QMainWindow):
         delete_action = menu.addAction("删除选中行")
         clear_samples_action = menu.addAction("清空样例")
 
+        add_chapter_action.setEnabled((not self._busy) and bool(missing_chapter_lines))
+        remove_chapter_action.setEnabled((not self._busy) and bool(existing_chapter_lines))
         edit_section_action.setEnabled((not self._busy) and clicked_line is not None)
         delete_chapter_action.setEnabled((not self._busy) and current_section is not None)
         add_sample_action.setEnabled((not self._busy) and bool(selected_lines))
@@ -1965,7 +2119,11 @@ class AppWindow(QMainWindow):
         clear_samples_action.setEnabled((not self._busy) and has_samples)
 
         chosen = menu.exec(self.source_preview_view.viewport().mapToGlobal(pos))
-        if chosen == edit_section_action:
+        if chosen == add_chapter_action:
+            self._add_lines_to_chapters(missing_chapter_lines)
+        elif chosen == remove_chapter_action:
+            self._remove_lines_from_chapters(existing_chapter_lines)
+        elif chosen == edit_section_action:
             if clicked_line is not None:
                 self._focus_line_for_edit(clicked_line, switch_to_source_preview=False)
             self.edit_current_section()
@@ -1980,6 +2138,87 @@ class AppWindow(QMainWindow):
             self.delete_selected_lines()
         elif chosen == clear_samples_action:
             self.clear_ai_regex_samples()
+
+    def _add_lines_to_chapters(self, line_numbers: list[int]) -> None:
+        if self._busy or not self.document_state.lines or not line_numbers:
+            return
+        chapter_by_line = {
+            item.line_number: item
+            for item in self.detections
+            if item.kind == DetectionKind.CHAPTER
+        }
+        added_lines: list[int] = []
+        for line_number in sorted(set(line_numbers)):
+            if not (1 <= line_number <= len(self.document_state.lines)):
+                continue
+            stripped = self.document_state.lines[line_number - 1].strip()
+            if not stripped:
+                continue
+            existing = chapter_by_line.get(line_number)
+            if existing is not None:
+                if existing.status == DetectionStatus.IGNORED:
+                    existing.status = DetectionStatus.CONFIRMED
+                    added_lines.append(line_number)
+                continue
+            self.detections.append(
+                DetectionItem(
+                    kind=DetectionKind.CHAPTER,
+                    line_number=line_number,
+                    text=stripped,
+                    reason="手动添加到章节目录",
+                    status=DetectionStatus.CONFIRMED,
+                    rule_index=None,
+                    rule_kind="manual",
+                    rule_pattern="",
+                    rule_description="手动添加",
+                    matched_text=stripped,
+                )
+            )
+            added_lines.append(line_number)
+
+        if not added_lines:
+            return
+        added_line_set = set(added_lines)
+        suppressed_noise = 0
+        for item in self.detections:
+            if (
+                item.kind == DetectionKind.NOISE
+                and item.line_number in added_line_set
+                and item.action == NoiseAction.REMOVE_LINE
+                and item.status in (DetectionStatus.CONFIRMED, DetectionStatus.PENDING)
+            ):
+                item.status = DetectionStatus.IGNORED
+                suppressed_noise += 1
+        self.detections.sort(key=lambda item: (item.line_number, item.kind.value, item.text.lower()))
+        self._refresh_after_local_edit(added_lines[0], rebuild_chapter_list=True)
+        suffix = f"（已自动忽略 {suppressed_noise} 条同行整行删除冗余）" if suppressed_noise else ""
+        if len(added_lines) == 1:
+            ln = added_lines[0]
+            title = self.document_state.lines[ln - 1].strip()
+            self.statusBar().showMessage(f"已添加到章节目录：第 {ln} 行（{title}）{suffix}")
+        else:
+            self.statusBar().showMessage(f"已添加 {len(added_lines)} 行到章节目录{suffix}")
+
+    def _remove_lines_from_chapters(self, line_numbers: list[int]) -> None:
+        if self._busy or not self.document_state.lines or not line_numbers:
+            return
+        target_lines = set(line_numbers)
+        kept: list[DetectionItem] = []
+        removed = 0
+        for item in self.detections:
+            if item.kind == DetectionKind.CHAPTER and item.line_number in target_lines:
+                if item.rule_kind == "manual":
+                    removed += 1
+                    continue
+                if item.status != DetectionStatus.IGNORED:
+                    item.status = DetectionStatus.IGNORED
+                    removed += 1
+            kept.append(item)
+        if not removed:
+            return
+        self.detections = kept
+        self._refresh_after_local_edit(min(target_lines), rebuild_chapter_list=True)
+        self.statusBar().showMessage(f"已从章节目录移除 {removed} 行")
 
     def _confirm_ai_regex_samples(self, selected_lines: list[int], sample_source: str) -> tuple[str, list[tuple[str, str]]] | None:
         dialog = QDialog(self)
@@ -2429,11 +2668,20 @@ class AppWindow(QMainWindow):
             if item.status == DetectionStatus.PENDING:
                 self.pending_count += 1
 
-    def _build_scan_summary_message(self) -> str:
+    def _build_scan_summary_message(
+        self,
+        *,
+        auto_confirmed: int = 0,
+        auto_confirm_blocked: int = 0,
+    ) -> str:
         """Build a detailed status bar message after scan completion."""
         parts = [f"扫描完成：发现 {self.chapter_count} 个章节"]
         if self.noise_count > 0:
             parts.append(f"{self.noise_count} 条冗余")
+        if auto_confirmed > 0:
+            parts.append(f"已自动确认 {auto_confirmed} 条")
+        if auto_confirm_blocked > 0:
+            parts.append(f"拦截 {auto_confirm_blocked} 条高风险未自动确认")
         if self.pending_count > 0:
             parts.append(f"待处理 {self.pending_count} 条")
         else:
@@ -2968,6 +3216,9 @@ class AppWindow(QMainWindow):
         self.detection_filter_proxy_model.set_dup_only(
             self.detection_dup_checkbox.isChecked()
         )
+        self.detection_filter_proxy_model.set_anomaly_only(
+            self.detection_anomaly_checkbox.isChecked()
+        )
         self._update_detection_filter_summary()
         if self.detection_filter_proxy_model.rowCount() == 0:
             self.detection_table.clearSelection()
@@ -2978,7 +3229,20 @@ class AppWindow(QMainWindow):
     def _update_detection_filter_summary(self) -> None:
         visible_count = self.detection_filter_proxy_model.rowCount()
         total_count = len(self.detections)
-        self.detection_filter_summary_label.setText(f"显示 {visible_count} / {total_count} 条")
+        parts = [f"显示 {visible_count} / {total_count} 条"]
+        dup_count = sum(
+            1 for item in self.detections
+            if item.kind == DetectionKind.CHAPTER and "⚠" in item.reason
+        )
+        anomaly_count = sum(
+            1 for item in self.detections
+            if item.kind == DetectionKind.CHAPTER and item.anomaly_reason
+        )
+        if dup_count > 0:
+            parts.append(f"重复 {dup_count}")
+        if anomaly_count > 0:
+            parts.append(f"异常 {anomaly_count}")
+        self.detection_filter_summary_label.setText(" | ".join(parts))
 
     def _ensure_detection_selection(self) -> None:
         selection_model = self.detection_table.selectionModel()
@@ -3463,18 +3727,47 @@ class AppWindow(QMainWindow):
         if not (1 <= line_number <= len(self.document_state.lines)):
             return
         text = self.document_state.lines[line_number - 1]
+        chapter_lines: set[int] = set()
         if self.detect_chapter_checkbox.isChecked():
             item = ChapterScanService(self.rule_set.chapter_rules).detect_line(line_number, text)
             if item is not None:
                 self.detections.append(item)
+                chapter_lines.add(line_number)
         if self.detect_ads_checkbox.isChecked():
             items = NoiseScanService(self.rule_set.noise_rules).detect_line_all(line_number, text)
+            remove_match_lines: set[int] = set()
+            if self.auto_confirm_noise_checkbox.isChecked():
+                chapter_lines.update(
+                    d.line_number
+                    for d in self.detections
+                    if d.kind == DetectionKind.CHAPTER and d.status != DetectionStatus.IGNORED
+                )
+                remove_match_lines = {
+                    d.line_number
+                    for d in self.detections
+                    if (
+                        d.kind == DetectionKind.NOISE
+                        and d.action == NoiseAction.REMOVE_MATCH
+                        and d.status != DetectionStatus.IGNORED
+                    )
+                }
+                remove_match_lines.update(
+                    d.line_number
+                    for d in items
+                    if d.action == NoiseAction.REMOVE_MATCH
+                )
             for item in items:
                 if (
                     self.auto_confirm_noise_checkbox.isChecked()
                     and item.confidence == NoiseConfidence.HIGH
                 ):
-                    item.status = DetectionStatus.CONFIRMED
+                    block_reason = auto_confirm_block_reason(
+                        item, chapter_lines, remove_match_lines
+                    )
+                    if block_reason is None:
+                        item.status = DetectionStatus.CONFIRMED
+                    elif "⚠" not in item.reason:
+                        item.reason = f"{item.reason}  {block_reason}"
                 self.detections.append(item)
 
     def _refresh_after_local_edit(self, focus_line: int, *, rebuild_chapter_list: bool = True) -> None:
@@ -3492,6 +3785,7 @@ class AppWindow(QMainWindow):
             if item.kind == DetectionKind.CHAPTER and "⚠" in item.reason:
                 item.reason = item.reason[: item.reason.index("⚠")].strip()
         annotate_duplicates(self.detections)
+        annotate_anomalous_chapters(self.detections)
 
         max_line = max(1, len(self.document_state.lines))
         focus_line = max(1, min(focus_line, max_line))

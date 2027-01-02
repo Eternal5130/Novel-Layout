@@ -25,15 +25,15 @@ from PySide6.QtWidgets import (
     QMessageBox,
 )
 
+from core.chapter_scan_service import MAX_CHAPTER_TITLE_LENGTH
 from core.rule_store import RuleStore
 from models.rule_set import NoiseAction, NoiseConfidence, ReplaceRule, RuleSet, ScanRule
 from core.safe_regex import RegexSafetyError, compile_keyword, compile_pattern
 from ui import tokens
 
 _PREVIEW_LIMIT = 50
-# Mirrors ChapterScanService.detect_line: chapter titles are only matched on
-# lines whose stripped length is within this bound.
-_CHAPTER_MAX_LEN = 40
+# Reuse ChapterScanService's exact limit so live preview matches full scans.
+_CHAPTER_MAX_LEN = MAX_CHAPTER_TITLE_LENGTH
 _ERROR_COLOR = tokens.ERROR
 
 

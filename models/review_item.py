@@ -50,6 +50,7 @@ class DetectionItem:
     matched_text: str = ""
     confidence: NoiseConfidence = NoiseConfidence.MEDIUM
     action: NoiseAction = NoiseAction.REMOVE_LINE
+    anomaly_reason: str = ""
 
     def __post_init__(self) -> None:
         self.confidence = coerce_noise_confidence(self.confidence)
